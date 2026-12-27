@@ -36,6 +36,24 @@ use crate::d3d::err;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
 pub(crate) const QUEUES: usize = 5;
+/// With the queue for the end of a frame ([`TAIL`]).
+const ALL: usize = QUEUES + 1;
+/// A second queue for graphics: what the engine's graphics queue is given from Ray Reconstruction (or the upscaler) to the frame's end runs
+/// there, beside the next frame's beginning on the engine's (`POLKA_TAIL_BESIDE=1`). The card is busy with small things one after the other
+/// and has room for more at the same time; the generated pictures show it, which cost a fifth of their own time so.
+const TAIL: usize = QUEUES;
+
+/// Whether the end of a frame goes beside the next one.
+pub(crate) fn tail_beside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("POLKA_TAIL_BESIDE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("PC renderer: the end of a frame (from Ray Reconstruction on) runs on a queue of its own, beside the next frame (POLKA_TAIL_BESIDE=1)");
+        }
+        on
+    })
+}
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
 
@@ -156,6 +174,7 @@ struct Pair {
 /// What goes out with the next call, and what is told of with the next signal.
 #[derive(Default)]
 struct Going {
+    mapped: u64,
     group: Vec<Option<ID3D12CommandList>>,
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
@@ -165,6 +184,8 @@ struct Going {
 /// What happens when a queue has come to signal `n`.
 struct Landing {
     n: u64,
+    /// Its place among the batches of both graphics queues.
+    batch: u64,
     /// The pairs that are free again, and what was in them ([`Open::marks`]).
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
@@ -184,8 +205,8 @@ struct Card {
 /// Since the start.
 #[derive(Default)]
 pub(crate) struct Counts {
-    ran: [AtomicU64; QUEUES],
-    calls: [AtomicU64; QUEUES],
+    ran: [AtomicU64; ALL],
+    calls: [AtomicU64; ALL],
     signals: AtomicU64,
     /// Lists that never ran: the engine's began anew or was none of ours, or they are of the wrong kind for the queue.
     stale: AtomicU64,
@@ -212,7 +233,13 @@ pub(crate) struct Submission {
     ready: [Mutex<Vec<usize>>; 2],
     /// Whether there are more of the first kind since [`Self::make_ready`] looked.
     more: (Mutex<bool>, Condvar),
-    cards: [Card; QUEUES],
+    cards: [Card; ALL],
+    /// The end of a frame goes to [`TAIL`] now; the fence with which that queue follows the engine's, and how far it was told to.
+    tail_on: AtomicBool,
+    hand: ID3D12Fence,
+    handed: AtomicU64,
+    /// Batches of the engine's graphics queue and of [`TAIL`], in the engine's order.
+    batches: AtomicU64,
     signals: Signals,
     pub(crate) counts: Counts,
 }
@@ -231,7 +258,16 @@ impl Submission {
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
         Ok(Submission {
-            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
+            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?, {
+                let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+                // SAFETY: a plain creation.
+                card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for the end of a frame"))?, 0)?
+            }],
+            tail_on: AtomicBool::new(false),
+            // SAFETY: a plain creation.
+            hand: unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence between the two graphics queues"))?,
+            handed: AtomicU64::new(0),
+            batches: AtomicU64::new(0),
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
             pairs: Mutex::default(),
@@ -250,9 +286,20 @@ impl Submission {
 
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
-        let card = &self.cards[which];
+        let mut which = if which == 0 && self.tail_on.load(Acquire) { TAIL } else { which };
+        let mut card = &self.cards[which];
         let mut g = lock(&card.going);
         for order in orders {
+            // (From the list that makes the frame's picture on, the queue beside has it.)
+            if which == 0 && tail_beside() && matches!(&order, Order::Run(open) if open.tail) {
+                self.flush(which, &mut g);
+                drop(g);
+                self.tail_on.store(true, Release);
+                self.hands_over();
+                which = TAIL;
+                card = &self.cards[which];
+                g = lock(&card.going);
+            }
             match order {
                 Order::Run(open) => {
                     let kind = {
@@ -283,7 +330,12 @@ impl Submission {
                     labels::went("writes", which, address, value);
                     self.signals.write(&card.queue, address, value);
                 }
-                Order::Note { address, value } => g.notes.push((address, value)),
+                Order::Note { address, value } => {
+                    if labels::scheduling() {
+                        tracing::info!("schedule queue={which} event=note id={address} value={value}");
+                    }
+                    g.notes.push((address, value));
+                }
             }
         }
     }
@@ -291,6 +343,41 @@ impl Submission {
     /// That was all of a call of the engine's: it goes out.
     pub(crate) fn sent(&self, which: usize) {
         self.flush(which, &mut lock(&self.cards[which].going));
+        if which == 0 && tail_beside() {
+            self.flush(TAIL, &mut lock(&self.cards[TAIL].going));
+        }
+    }
+
+    /// The queue beside goes on only when the engine's graphics queue has done all it was given so far.
+    fn hands_over(&self) {
+        let n = self.handed.fetch_add(1, Relaxed) + 1;
+        // SAFETY: queues and a fence of ours. (If that fails the device is gone, and the next call says it.)
+        unsafe {
+            if let Err(why) = self.cards[0].queue.Signal(&self.hand, n) {
+                tracing::error!("PC renderer: the graphics queue could not say how far it is to the queue beside ({n}): {why}");
+            }
+            if let Err(why) = self.cards[TAIL].queue.Wait(&self.hand, n) {
+                tracing::error!("PC renderer: the queue beside could not wait for the graphics queue ({n}): {why}");
+            }
+        }
+    }
+
+    /// The queue the frames' pictures are made on: the one beside, if there is one, else the engine's for graphics.
+    pub(crate) fn pictures_queue(&self) -> &ID3D12CommandQueue {
+        &self.cards[if tail_beside() { TAIL } else { 0 }].queue
+    }
+
+    /// The engine shows a frame: what it gave its graphics queue so far comes before the picture, and the next frame is the engine's queue's again.
+    pub(crate) fn frame_shown(&self) {
+        if !tail_beside() {
+            return;
+        }
+        self.flush(0, &mut lock(&self.cards[0].going));
+        self.flush(TAIL, &mut lock(&self.cards[TAIL].going));
+        if !self.tail_on.swap(false, Release) {
+            // (No list made the frame's picture apart: the queue beside has nothing of this frame, and waits for all of it.)
+            self.hands_over();
+        }
     }
 
     fn flush(&self, which: usize, g: &mut Going) {
@@ -300,10 +387,19 @@ impl Submission {
         let queue = &self.cards[which].queue;
         let began = Instant::now();
         // (If that fails the device is gone, and the next call says it.)
-        if let Err(why) = self.mapper.before(queue) {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!("PC renderer: the card was not told of mappings before a list: {why}");
+        // A queue stays behind its own waits. Remember only the value known before the call:
+        // another thread may have asked for more mappings by the time it returns.
+        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let reuse = *REUSE.get_or_init(|| std::env::var("POLKA_REUSE_MAPPING_WAIT").is_ok_and(|v| v.trim() == "1"));
+        let needed = if reuse { self.mapper.sent() } else { 0 };
+        if !reuse || needed != g.mapped {
+            if let Err(why) = self.mapper.before(queue) {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!("PC renderer: the card was not told of mappings before a list: {why}");
+                }
+            } else {
+                g.mapped = needed;
             }
         }
         // (By itself: which of the two takes long now and then is another matter.)
@@ -323,6 +419,10 @@ impl Submission {
 
     /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
     pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
+        if which == 0 && tail_beside() {
+            self.flush(0, &mut lock(&self.cards[0].going));
+        }
+        let which = if which == 0 && self.tail_on.load(Acquire) { TAIL } else { which };
         let card = &self.cards[which];
         let mut g = lock(&card.going);
         self.flush(which, &mut g);
@@ -330,10 +430,13 @@ impl Submission {
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
         let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
+        let batch = self.batches.fetch_add(1, Relaxed);
+        lock(&card.landing).push_back(Landing { n, batch, ran, notes, word: word.clone(), value });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
-        let _ = unsafe { card.queue.Signal(&card.done, n) };
+        if let Err(why) = unsafe { card.queue.Signal(&card.done, n) } {
+            tracing::error!("PC renderer: queue {which} could not signal batch {n}: {why}");
+        }
     }
 
     /// The engine's processor wrote a word that a queue may wait for.
@@ -343,16 +446,19 @@ impl Submission {
     }
 
     /// Does what waited for the card, as far as it has come. How far that is.
-    pub(crate) fn land(&self) -> [u64; QUEUES] {
+    pub(crate) fn land(&self) -> [u64; ALL] {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
         let done = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look();
-        for (card, &done) in self.cards.iter().zip(&done) {
+        // (The queue beside first: a batch of the engine's graphics queue is not over for the engine before an earlier one there is.)
+        for which in [TAIL, 0, 1, 2, 3, 4] {
+            let (card, done) = (&self.cards[which], done[which]);
             loop {
+                let earlier = if which == 0 { lock(&self.cards[TAIL].landing).front().map(|l| l.batch) } else { None };
                 let l = {
                     let mut landing = lock(&card.landing);
-                    if landing.front().is_none_or(|l| l.n > done) {
+                    if landing.front().is_none_or(|l| l.n > done || earlier.is_some_and(|e| e < l.batch)) {
                         break;
                     }
                     landing.pop_front().expect("just seen")
@@ -370,7 +476,7 @@ impl Submission {
                         unsafe { AtomicU32::from_ptr(address as *mut u32) }.store(value, Release);
                     }
                 }
-                if card.kind == 0 {
+                if which == 0 {
                     super::lead::done(l.n);
                 }
                 labels::went("through", card.kind, l.word.address(), l.value);
@@ -384,7 +490,7 @@ impl Submission {
     pub(crate) fn work(&self) {
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
+        let fences: [Option<ID3D12Fence>; ALL] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
         let mut gone = false;
         loop {
             let done = self.land();
@@ -401,7 +507,7 @@ impl Submission {
                 self.device.SetEventOnMultipleFenceCompletion(
                     fences.as_ptr(),
                     next.as_ptr(),
-                    QUEUES as u32,
+                    ALL as u32,
                     D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
                     self.signals.wake.0,
                 )
@@ -539,7 +645,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default() });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default(), counted: false, tail: false });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -550,7 +656,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default() })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default(), counted: false, tail: false })
     }
 
     fn send(&self, open: Open, token: usize) {
@@ -661,7 +767,8 @@ impl Signals {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
-                let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+                let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+                    .inspect_err(|why| tracing::error!("PC renderer: no fence for word {address:#x}: {why}")).ok()?;
                 e.insert(Signal { fence, followed: false, last: 0 })
             }
         };
@@ -682,7 +789,10 @@ impl Signals {
         self.writes.fetch_add(1, Relaxed);
         let Some((fence, _)) = self.fence(address, Some(value)) else { return };
         // SAFETY: a fence that lives as long as `self`.
-        let _ = unsafe { queue.Signal(&fence, value) };
+        if let Err(why) = unsafe { queue.Signal(&fence, value) } {
+            tracing::error!("PC renderer: queue signal of {value} at {address:#x} failed: {why}");
+            return;
+        }
         self.is_late(Late { address, value, fence, by_card: true });
     }
 
@@ -691,7 +801,10 @@ impl Signals {
         let Some((fence, followed)) = self.fence(address, None) else { return };
         // SAFETY: as above, and a plain query.
         let there = unsafe {
-            let _ = queue.Wait(&fence, value);
+            if let Err(why) = queue.Wait(&fence, value) {
+                tracing::error!("PC renderer: queue wait for {value} at {address:#x} failed: {why}");
+                return;
+            }
             fence.GetCompletedValue() >= value
         };
         // (One that was set once and for all is waited for again and again.)
@@ -705,7 +818,9 @@ impl Signals {
         self.told.fetch_add(1, Relaxed);
         let Some((fence, _)) = self.fence(address, Some(value)) else { return };
         // SAFETY: as above.
-        let _ = unsafe { fence.Signal(value) };
+        if let Err(why) = unsafe { fence.Signal(value) } {
+            tracing::error!("PC renderer: processor signal of {value} at {address:#x} failed: {why}");
+        }
     }
 
     fn is_late(&self, l: Late) {
@@ -743,7 +858,9 @@ impl Signals {
             }
             if now >= l.value {
                 // SAFETY: nobody else signals it (see [`Self::fence`], which takes this lock).
-                let _ = unsafe { l.fence.Signal(now) };
+                if let Err(why) = unsafe { l.fence.Signal(now) } {
+                    tracing::error!("PC renderer: late signal of {now} at {:#x} failed: {why}", l.address);
+                }
             }
             now < l.value
         });

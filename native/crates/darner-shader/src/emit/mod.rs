@@ -99,6 +99,21 @@
 mod abi;
 mod alike;
 mod bitcode;
+/// The schedules ported from larp-more-better 0.9.0 (GPL-3.0-or-later), for the pack maker
+/// alone: set once, before any program is translated.
+pub mod moon_pack {
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+    pub(super) static MODE: AtomicU8 = AtomicU8::new(0);
+    pub(super) static CHANGED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    /// Whether loads, and whether arithmetic, are put off to their first use in the programs listed.
+    pub fn configure(loads: bool, arithmetic: bool, sink: bool) {
+        MODE.store(u8::from(loads) | (u8::from(arithmetic) << 1) | (u8::from(sink) << 2), Relaxed);
+    }
+    /// How many blocks were reordered so far by the loads' schedule and by the arithmetic's, and how many programs had loads sunk.
+    pub fn changed_blocks() -> [u64; 3] {
+        [CHANGED[0].load(Relaxed), CHANGED[1].load(Relaxed), CHANGED[2].load(Relaxed)]
+    }
+}
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
@@ -401,6 +416,48 @@ pub(crate) fn loop_alike() -> bool {
 pub(crate) fn paired_lane_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DARNER_PAIRED_LANE_READS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether an exchange between the two host waves of a console wave that its block makes only
+/// once takes LDS dwords of its own (`lower::Lower::once_dwords`), and so one group barrier
+/// instead of two: off with `POLKA_ONCE_EXCHANGES=0`.
+pub(crate) fn once_exchanges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("POLKA_ONCE_EXCHANGES").ok().as_deref()))
+}
+
+/// Whether a console wave64 compute program with no rule of its own, on a host of 32-lane waves,
+/// runs each host wave as a wave of its own (`lower::with_local_waves`) wherever its wave-wide
+/// values are proven to be the allocation idiom's (`lower::wave_local`): no exchange between
+/// the two host waves and none of the exchanges' group barriers. Each lane still gets a slot of
+/// its own; the order of a group's entries in a list differs, as it does between groups. Off
+/// with `POLKA_PROVEN_LOCAL_WAVES=0`.
+pub(crate) fn proven_local_waves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("POLKA_PROVEN_LOCAL_WAVES").ok().as_deref()))
+}
+
+/// Whether a console wave64 program's host waves of 32 find their first console threads
+/// without group memory where the group is two host waves (`lower::Lower::wave_base`): off
+/// with `POLKA_BASE_BY_FIRST_THREAD=0`.
+pub(crate) fn base_by_first_thread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("POLKA_BASE_BY_FIRST_THREAD").ok().as_deref()))
+}
+
+/// Whether a split program's LDS write gets no meeting of its own where no LDS access lies
+/// after the last meeting kept (`lower::lds_left_out`): off with `POLKA_FIRST_WRITE_FREE=0`.
+pub(crate) fn first_write_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("POLKA_FIRST_WRITE_FREE").ok().as_deref()))
+}
+
+/// Whether a proven program that each host wave on its own still leaves for waves of 64 is
+/// tried in its exact forms without early-outs or empty skips (`emit_forms`): off with
+/// `POLKA_LOCAL_FORMS=0`.
+pub(crate) fn local_forms() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("POLKA_LOCAL_FORMS").ok().as_deref()))
 }
 
 /// A translation switch's value where the switch is on by default: off with `0`, `off`,
@@ -1130,15 +1187,52 @@ fn emit_forms(
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
+    // Also, with no rule of its own, any such program whose wave-wide values are proven to be the idiom's
+    // ([`proven_local_waves`]): the exchanges and their group barriers are what it loses.
+    if (by_hash::rule(c) == Some(by_hash::Rule::LocalWaves) || by_hash::rule(c).is_none() && proven_local_waves())
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
-        && lower::wave_local(p, st).is_ok()
     {
-        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-        if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
-            return local.map(|(shader, _)| shader);
+        // (`POLKA_LOCAL_WAVES_REPORT=1`: why a program is not taken this way, on stderr)
+        let report = std::env::var("POLKA_LOCAL_WAVES_REPORT").is_ok_and(|v| v.trim() == "1");
+        match lower::wave_local(p, st) {
+            Ok(()) => {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+                    return local.map(|(shader, _)| shader);
+                }
+                // Still for waves of 64 (LDS accesses behind an early-out, where not every
+                // lane runs): the exact forms with the early-outs, or the skips no lane is
+                // left for, left out. Every lane then runs the body, its own work under its
+                // own mask, and the halves meet at the same barriers.
+                if local_forms() {
+                    let forms = [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)];
+                    for q in forms.iter().flatten() {
+                        let Ok(qst) = structure::structure(q) else { continue };
+                        if lower::wave_local(q, &qst).is_err() {
+                            continue;
+                        }
+                        let Ok(qio) = io::raise(q, native) else { continue };
+                        let Ok(qres) = resource::track(q, &native.layout, native.stage, Some(&qst)) else { continue };
+                        let made = lower::with_local_waves(|| emit_program(c, native, q, &qst, &qio, &qres));
+                        if matches!(&made, Ok((_, wave)) if *wave != Some(64)) {
+                            return made.map(|(shader, _)| shader);
+                        }
+                    }
+                }
+                if report {
+                    match &local {
+                        Ok(_) => eprintln!("local waves {:016x}: made for waves of 64", by_hash::hash(c)),
+                        Err(e) => eprintln!("local waves {:016x}: not made: {e:?}", by_hash::hash(c)),
+                    }
+                }
+            }
+            Err((at, why)) => {
+                if report {
+                    eprintln!("local waves {:016x}: not the idiom at {at:#x}: {why}", by_hash::hash(c));
+                }
+            }
         }
     }
     let original = emit_program(c, native, p, st, io, res);

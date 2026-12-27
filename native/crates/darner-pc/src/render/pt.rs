@@ -1,8 +1,8 @@
 //! Path traced light after VIPT (noasden, GPL-3.0-or-later: github.com/noasden/VIPT), which stands on VODKA's renderer; here it is brought to
 //! this one a step at a time. `POLKA_PATH_TRACING=1` asks for it.
 //!
-//! The first step, and all there is so far: the engine's passes that VIPT runs its own beside, before or in place of are known by the hash of
-//! their programs, and the log says which of them this game's frames have, on which queue and how large. Nothing is drawn and nothing is left
+//! The census: the engine's passes that VIPT runs its own beside, before or in place of are known by the hash of
+//! their programs, and the log says which of them this game's frames have, on which queue, how large and with which bindings. Nothing is drawn and nothing is left
 //! out. (A hash that is the same names the same program; it does not say that what is bound to it here lies where VIPT reads it.)
 
 use std::sync::OnceLock;
@@ -61,18 +61,22 @@ pub(crate) fn requested() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var("POLKA_PATH_TRACING").is_ok_and(|v| v.trim() == "1");
         if on {
-            tracing::info!("path tracing: asked for; so far the engine's passes are only looked for and written down, nothing is drawn with them");
+            tracing::info!("path tracing: asked for; census enabled, private lanes report separately");
         }
         on
     })
 }
 
 /// A dispatch of the engine's with the compute program `hash`: `later` on its second queue; the groups, or where the card reads them.
-pub(crate) fn observe(hash: u64, later: bool, groups: [u32; 3], indirect: Option<u64>) {
+/// Return the sample number for the binding census, once per recorded dispatch across both queues.
+pub(crate) fn observe(hash: u64, later: bool, groups: [u32; 3], indirect: Option<u64>) -> Option<u32> {
+    let mut sample = None;
     LOOKED.fetch_add(1, Relaxed);
     let began = *BEGAN.get_or_init(Instant::now);
     if let Ok(i) = PASSES.binary_search_by_key(&hash, |p| p.0) {
-        if MET[i].fetch_add(1, Relaxed) == 0 {
+        let previous = MET[i].fetch_add(1, Relaxed);
+        sample = binding_sample(previous);
+        if previous == 0 {
             let size = indirect.map_or_else(|| format!("{} x {} x {} groups", groups[0], groups[1], groups[2]), |at| format!("groups read at {at:#x}"));
             tracing::info!("path tracing: met {hash:016x}, {}: {size}, on the {} queue", PASSES[i].1, if later { "second" } else { "first" });
         }
@@ -85,11 +89,21 @@ pub(crate) fn observe(hash: u64, later: bool, groups: [u32; 3], indirect: Option
             tracing::info!("path tracing: {:016x} {} times ({})", p.0, n.load(Relaxed), p.1);
         }
     }
+    sample
+}
+
+fn binding_sample(previous: u32) -> Option<u32> {
+    (previous < 3).then(|| previous + 1)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PASSES;
+    use super::{PASSES, binding_sample};
+
+    #[test]
+    fn only_the_first_three_dispatches_describe_their_bindings() {
+        assert_eq!([0, 1, 2, 3, u32::MAX].map(binding_sample), [Some(1), Some(2), Some(3), None, None]);
+    }
 
     #[test]
     fn the_passes_are_in_order_and_each_is_there_once() {

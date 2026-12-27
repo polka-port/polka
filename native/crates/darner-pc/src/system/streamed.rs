@@ -562,6 +562,26 @@ fn pool() -> Option<MutexGuard<'static, Pool>> {
     Some(POOL.get()?.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
+/// The ten budgets as the pool was set up with them (after `POLKA`'s own lowering, if any).
+static SHARES_AT_START: OnceLock<[u64; 10]> = OnceLock::new();
+/// A budget this small stays whole.
+const SHARE_FLOOR: u64 = 16 << 20;
+
+/// Sets every budget to `share` thousandths of what the run started with ([`super::breath`]); the small ones stay whole. The engine
+/// reads them anew at each look, so it lets go of what matters least by itself; the pool's own budget stays, for what must load.
+/// In MiB what each may hold now; `None` before the pool is set up.
+pub(crate) fn breathe(share: u32) -> Option<[u64; 10]> {
+    let start = SHARES_AT_START.get()?;
+    let mut now = [0; 10];
+    for (i, &start) in start.iter().enumerate() {
+        let budget = if start <= SHARE_FLOOR || share >= 1000 { start } else { ((u128::from(start) * u128::from(share) / 1000) as u64 & !(PAGE as u64 - 1)).max(SHARE_FLOOR) };
+        // SAFETY: a live variable of the engine's, eight bytes, which it reads in one load.
+        unsafe { AtomicU64::from_ptr((super::base() + place::SHARES + 8 * i) as *mut u64) }.store(budget, Relaxed);
+        now[i] = budget >> 20;
+    }
+    Some(now)
+}
+
 /// A budget of the engine's for one kind of thing, when it is to aim for `target` instead of the `pool` it has.
 fn lowered(share: u64, target: u64, pool: u64) -> u64 {
     ((u128::from(share) * u128::from(target) / u128::from(pool)) as u64) & !(PAGE as u64 - 1)
@@ -600,6 +620,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             }
             tracing::info!("streamed memory: the engine aims for {} MiB, in a pool of {} MiB", target >> 20, budget >> 20);
         }
+        let _ = SHARES_AT_START.set(std::array::from_fn(|i| figure(place::SHARES + 8 * i).load(Relaxed)));
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
     }

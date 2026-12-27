@@ -236,7 +236,40 @@ fn forwarder() {
     assert!(status.success(), "forward/nvngx.rs did not compile");
 }
 
+// Standalone compute shader, outside the title replacement pack. Keep the
+// generated DXIL in OUT_DIR so a source-only patch needs no binary sidecar.
+fn records_shader() {
+    use std::path::PathBuf;
+    println!("cargo:rerun-if-changed=shaders/pt/records.hlsl");
+    println!("cargo:rerun-if-env-changed=DXC");
+    let dxc = std::env::var_os("DXC").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| {
+        std::fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\bin").into_iter().flatten().flatten()
+            .map(|dir| dir.path().join(r"x64\dxc.exe")).filter(|p| p.is_file()).max()
+    }).unwrap_or_else(|| PathBuf::from("dxc"));
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("records.dxil");
+    let status = std::process::Command::new(&dxc)
+        .args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-Fo"])
+        .arg(out).arg("shaders/pt/records.hlsl").status().expect("DXC for records.hlsl");
+    assert!(status.success(), "records.hlsl failed: {status}");
+    println!("cargo:rerun-if-changed=shaders/pt/hit.hlsli");
+    println!("cargo:rerun-if-changed=shaders/pt/sun.hlsl");
+    println!("cargo:rerun-if-changed=../../shaders/replace/view_heap_layout.hlsli");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("sun.dxil");
+    let status = std::process::Command::new(&dxc)
+        .args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-Fo"])
+        .arg(out).arg("shaders/pt/sun.hlsl").status().expect("DXC for sun.hlsl");
+    assert!(status.success(), "sun.hlsl failed: {status}");
+    println!("cargo:rerun-if-changed=shaders/pt/gi.hlsl");
+    println!("cargo:rerun-if-changed=../../shaders/replace/view_heap_layout.hlsli");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("gi.dxil");
+    let status = std::process::Command::new(dxc)
+        .args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-Fo"])
+        .arg(out).arg("shaders/pt/gi.hlsl").status().expect("DXC for gi.hlsl");
+    assert!(status.success(), "gi.hlsl failed: {status}");
+}
+
 fn main() {
+    records_shader();
     println!("cargo:rerun-if-changed=build.rs");
     build_pictures::write();
     forwarder();

@@ -77,6 +77,10 @@ pub(crate) struct Open {
     pub(crate) crumbs: Vec<String>,
     /// Its draws by the kinds of their work, while the card's time is taken.
     pub(crate) drawn: clock::Passes,
+    /// The card counts what its draws make.
+    pub(crate) counted: bool,
+    /// It makes the frame's picture (Ray Reconstruction or the upscaler): from it on the frame may run beside the next one.
+    pub(crate) tail: bool,
 }
 
 /// What the engine says of textures' states and of memory.
@@ -484,9 +488,10 @@ impl Renderer {
             n(&self.pieces.most),
             n(&self.pieces.over),
         ) + &format!(
-            "; {} barriers ({} of them for everything) with {} changes of layouts ({} at the beginning of a list, {} by a copy)",
+            "; {} barriers ({} of them for everything: {}) with {} changes of layouts ({} at the beginning of a list, {} by a copy)",
             n(&c.barriers),
             n(&c.barriers_full),
+            layouts::full_waits(),
             n(&c.changes),
             n(&c.entered),
             n(&c.handed)
@@ -593,6 +598,85 @@ impl Set {
     }
 }
 
+/// Mesh draws with one pipeline and tables, each with its own addresses, words and groups: one record each, one order to the card.
+/// (larp-more-better packs one view a draw, `mesh_multidraw.rs`; here every address and word of the root signature goes into the record,
+/// so a run ends only where a table, the pipeline or the fixed state changes.)
+struct Batch {
+    shape: Arc<BatchShape>,
+    state: usize,
+    /// The records: where in the tables' buffer, and for the processor.
+    at: u64,
+    to: usize,
+    room: u32,
+    count: u32,
+}
+
+/// What a record of a [`Batch`] holds: addresses first, then words, then the groups.
+struct BatchShape {
+    signature: ID3D12CommandSignature,
+    stride: u32,
+    /// The parameters it sets.
+    mask: u64,
+}
+
+static BATCHED: AtomicU64 = AtomicU64::new(0);
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether mesh draws go to the card together (`POLKA_MESH_BATCH=1`).
+fn batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("POLKA_MESH_BATCH").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("PC renderer: mesh draws whose numbers the processor has go to the card together (POLKA_MESH_BATCH=1)");
+        }
+        on
+    })
+}
+
+/// Mesh draws that went together so far, and in how many orders.
+pub(crate) fn batched_so_far() -> (u64, u64) {
+    (BATCHED.load(Relaxed), BATCHES.load(Relaxed))
+}
+
+impl BatchShape {
+    fn new(device: &ID3D12Device, root: &ID3D12RootSignature, touched: &[(u32, u8, u32)]) -> Option<BatchShape> {
+        let mut arguments = Vec::with_capacity(touched.len() + 1);
+        let (mut bytes, mut mask) = (0u32, 0u64);
+        for &(param, kind, count) in touched {
+            if kind == 4 {
+                arguments.push(D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: param, DestOffsetIn32BitValues: 0, Num32BitValuesToSet: count } },
+                });
+                bytes += 4 * count;
+                mask |= 1 << param;
+                continue;
+            }
+            let (of, to) = match kind {
+                1 => (D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_DESC_0 { ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 { RootParameterIndex: param } }),
+                2 => (D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW, D3D12_INDIRECT_ARGUMENT_DESC_0 { ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: param } }),
+                _ => (D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW, D3D12_INDIRECT_ARGUMENT_DESC_0 { UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: param } }),
+            };
+            arguments.push(D3D12_INDIRECT_ARGUMENT_DESC { Type: of, Anonymous: to });
+            bytes += 8;
+            mask |= 1 << param;
+        }
+        arguments.push(D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, ..Default::default() });
+        let stride = (bytes + 12).next_multiple_of(8);
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: arguments.len() as u32, pArgumentDescs: arguments.as_ptr(), NodeMask: 0 };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        // SAFETY: a description that lives for the call; the root signature of the pipeline whose draws it is for.
+        match unsafe { device.CreateCommandSignature(&desc, if mask == 0 { None } else { Some(root) }, &mut signature) } {
+            Ok(()) => signature.map(|signature| BatchShape { signature, stride, mask }),
+            Err(e) => {
+                tracing::warn!("PC renderer: mesh draws of one kind stay apart: the card refuses an order for {} arguments of {stride} bytes ({e}): {touched:?}", arguments.len());
+                None
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Constants,
@@ -615,6 +699,8 @@ struct Fixed {
 
 /// See the module.
 pub(crate) struct Recorder {
+    sun_scene: Option<pt_sun::Scene>,
+    gi_scene: Option<pt_sun::gi::Ticket>,
     r: Arc<Renderer>,
     ctx: usize,
     /// The engine's block of the context's queue.
@@ -637,6 +723,19 @@ pub(crate) struct Recorder {
     tally: Tally,
     /// Graphics, compute.
     sets: [Set; 2],
+    /// Mesh draws that wait to go to the card as one order ([`Batch`]), and what belongs to that.
+    batch: std::cell::RefCell<Option<Batch>>,
+    /// While the arguments of such a draw are looked at: they are kept, not set in the list.
+    deferring: bool,
+    /// Graphics parameters whose kept value the list does not have.
+    unsent: std::cell::Cell<u64>,
+    /// Of what kind each parameter was set last: 1 constants, 2 shader, 3 unordered, 4 words.
+    kinds: [u8; 64],
+    /// The parameters of the draw that is looked at: which, of what kind, how many words.
+    touched: Vec<(u32, u8, u32)>,
+    shapes: HashMap<(usize, Vec<(u32, u8, u32)>), Option<Arc<BatchShape>>>,
+    /// Room in the tables' buffer that a batch took and did not use: its end, and the end of what it used.
+    returned: std::cell::Cell<Option<(u64, u64)>>,
     tables: [[Table; 4]; 2],
     stamps: u64,
     fixed: Fixed,
@@ -693,6 +792,12 @@ fn peek<T: Copy>(place: usize) -> T {
 #[path = "transfer.rs"]
 mod transfer;
 use transfer::{Asking, Queries, Uploads};
+#[path = "pt/bindings.rs"]
+mod pt_bindings;
+#[path = "pt/capture.rs"]
+mod pt_capture;
+#[path = "pt/sun.rs"]
+pub(super) mod pt_sun;
 #[path = "structures.rs"]
 mod structures;
 #[path = "estimate.rs"]
@@ -711,6 +816,8 @@ impl Recorder {
             loose: false,
             open: None,
             token: 0,
+            sun_scene: None,
+            gi_scene: None,
             number: 0,
             calls: 0,
             inbox,
@@ -719,6 +826,13 @@ impl Recorder {
             tracker: Tracker::default(),
             tally: Tally::default(),
             sets: Default::default(),
+            batch: Default::default(),
+            deferring: false,
+            unsent: Default::default(),
+            kinds: [0; 64],
+            touched: Vec::new(),
+            shapes: HashMap::new(),
+            returned: Default::default(),
             tables: Default::default(),
             stamps: 0,
             fixed: Fixed::default(),
@@ -758,6 +872,9 @@ impl Recorder {
     #[inline]
     pub(super) fn mark(&mut self, kind: u64, name: impl Fn() -> String) {
         self.crumb(&name);
+        if self.open.as_ref().is_some_and(|open| open.marks.last() != Some(&kind)) {
+            self.flush();
+        }
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
@@ -802,7 +919,99 @@ impl Recorder {
 
     /// The list, as long as one is open.
     fn list(&self) -> ID3D12GraphicsCommandList7 {
+        self.flush();
         self.open.as_ref().expect("a list is open").list.clone()
+    }
+
+    /// The list, for a draw that may join the mesh draws that wait.
+    fn list_kept(&self) -> ID3D12GraphicsCommandList7 {
+        self.open.as_ref().expect("a list is open").list.clone()
+    }
+
+    /// The mesh draws that wait go to the card, as one order: before anything else is put into the list.
+    fn flush(&self) {
+        let Some(b) = self.batch.borrow_mut().take() else { return };
+        let Some(open) = &self.open else { return };
+        // SAFETY: the list that is open; a signature made with the root signature in place; records in the tables' buffer, which the card may read.
+        unsafe { open.list.ExecuteIndirect(&b.shape.signature, b.count, &self.r.views.tables.resource, b.at, None, 0) };
+        // (What the order set, the list has no more.)
+        self.unsent.set(self.unsent.get() | b.shape.mask);
+        let stride = u64::from(b.shape.stride);
+        self.returned.set(Some((b.at + u64::from(b.room) * stride, b.at + u64::from(b.count) * stride)));
+        BATCHES.fetch_add(1, Relaxed);
+    }
+
+    /// Sets what was kept and not set: for a draw that goes into the list by itself.
+    fn materialize(&mut self, list: &ID3D12GraphicsCommandList7) {
+        let mut bits = self.unsent.replace(0);
+        while bits != 0 {
+            let param = bits.trailing_zeros();
+            bits &= bits - 1;
+            let set = &self.sets[0];
+            let value = set.values[param as usize];
+            // SAFETY: as [`Self::set`].
+            unsafe {
+                match self.kinds[param as usize] {
+                    1 if set.valid >> param & 1 != 0 => list.SetGraphicsRootConstantBufferView(param, value),
+                    2 if set.valid >> param & 1 != 0 => list.SetGraphicsRootShaderResourceView(param, value),
+                    3 if set.valid >> param & 1 != 0 => list.SetGraphicsRootUnorderedAccessView(param, value),
+                    4 => {
+                        if let Some(n) = set.blocks.iter().position(|b| b.0 == param) {
+                            list.SetGraphicsRoot32BitConstants(param, set.blocks[n].1, set.words[n].as_ptr().cast(), 0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A mesh draw of `groups` joins those that wait. `false`: it cannot, and nothing waits any more.
+    fn batched(&mut self, made: &Made, groups: u32) -> bool {
+        self.touched.sort_unstable();
+        self.touched.dedup_by_key(|t| t.0);
+        let key = (self.sets[0].signature, std::mem::take(&mut self.touched));
+        let shape = match self.shapes.get(&key) {
+            Some(shape) => shape.clone(),
+            None => {
+                let shape = made.signature.as_ref().and_then(|root| BatchShape::new(&self.r.device, root, &key.1)).map(Arc::new);
+                self.shapes.insert(key.clone(), shape.clone());
+                shape
+            }
+        };
+        self.touched = key.1;
+        let Some(shape) = shape else {
+            self.flush();
+            return false;
+        };
+        let goes_on = self.batch.borrow().as_ref().is_some_and(|b| b.state == self.state && Arc::ptr_eq(&b.shape, &shape) && b.count < b.room);
+        if !goes_on {
+            self.flush();
+            let room = (4096 / shape.stride).clamp(4, 64);
+            let (at, to) = self.room(u64::from(room * shape.stride), 8);
+            *self.batch.borrow_mut() = Some(Batch { shape: shape.clone(), state: self.state, at, to: to as usize, room, count: 0 });
+        }
+        let mut waits = self.batch.borrow_mut();
+        let b = waits.as_mut().expect("just made");
+        let set = &self.sets[0];
+        // SAFETY: room of ours in the tables' buffer, a record's worth for each of `room`.
+        unsafe {
+            let mut to = (b.to as *mut u8).add((b.count * shape.stride) as usize);
+            for &(param, kind, count) in &self.touched {
+                if kind != 4 {
+                    to.cast::<u64>().write_unaligned(set.values[param as usize]);
+                    to = to.add(8);
+                } else {
+                    let words = set.blocks.iter().position(|b| b.0 == param).map_or([0u32; 64], |n| set.words[n]);
+                    std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), to, 4 * count as usize);
+                    to = to.add(4 * count as usize);
+                }
+            }
+            to.cast::<[u32; 3]>().write_unaligned([groups, 1, 1]);
+        }
+        b.count += 1;
+        BATCHED.fetch_add(1, Relaxed);
+        true
     }
 
     /// Opens a list of ours: the next thing the engine's list has its queue do ([`super::submit::Order`]). `false`: there is none to be had.
@@ -856,6 +1065,8 @@ impl Recorder {
         self.sets = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
+        self.sun_scene = None;
+        self.gi_scene = None;
         self.state = 0;
         self.targets_of = None;
         self.runs.clear();
@@ -884,6 +1095,8 @@ impl Recorder {
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
         self.loose = false;
+        self.flush();
+        self.unsent.set(0);
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         self.end_queries(&open.list);
@@ -906,6 +1119,9 @@ impl Recorder {
             }
             if let Some(clock) = clock::of(&open.marks) {
                 clock.close(&mut open);
+            }
+            if let Some(ids) = &self.tracker.conflicts {
+                tracing::info!("schedule list={} slot={} epoch={} textures={ids:?}", open.name, open.number, self.frame);
             }
             work::ends(&open);
             // SAFETY: a list of ours, recorded on this thread.
@@ -947,10 +1163,21 @@ impl Recorder {
             return false;
         }
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
+        if let Some(open) = &mut self.open
+            && (kind == clock::RAYS || kind == clock::UPSCALER)
+        {
+            open.tail = true;
+        }
         self.mark(kind, || name.into());
         let list = self.list();
         self.tracker.emit(&list);
+        if let Some(open) = &mut self.open {
+            clock::parts(open);
+        }
         f(&list);
+        if let Some(open) = &mut self.open {
+            clock::whole(open);
+        }
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
         self.worked = true;
@@ -1088,7 +1315,7 @@ impl Recorder {
             self.put(at::WORKED, 1u8);
             self.barriers();
             let r = self.shared();
-            let list = self.list();
+            let list = self.list_kept();
             let Some(made) = self.graphics_program(bits) else {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (no pipeline)", None, None, None);
@@ -1104,6 +1331,9 @@ impl Recorder {
             let (kind, state) = (self.mark_draw(), self.state);
             let role = self.role();
             let mut fixed = self.fixed_state(&list, made, work);
+            if role == Some(Role::MirrorSky) {
+                self.flush();
+            }
             if role == Some(Role::MirrorSky) && fixed.is_some() && self.light_mirror(&list) {
                 fixed = self.bind_targets(&list).ok().and_then(|()| self.fixed_state(&list, made, work));
             }
@@ -1112,22 +1342,59 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
             };
-            if !self.arguments(&list, Pipe::Graphics, made, quad) {
+            // (Mesh draws whose numbers the processor has may go to the card together, each with its own arguments: `POLKA_MESH_BATCH=1`.)
+            let together = matches!(work, Work::Groups { .. }) && batch_on() && !listing::on() && !crash::on();
+            self.touched.clear();
+            self.deferring = together;
+            let with = self.arguments(&list, Pipe::Graphics, made, quad);
+            self.deferring = false;
+            if !with {
+                self.flush();
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            if let Some(clock) = clock::running()
+                && let Some(open) = &mut self.open
+            {
+                clock.counts(open);
+            }
             if matches!(work, Work::Indirect { .. }) && self.program.as_ref().is_some_and(|(_, p)| p.windows) {
                 self.tracker.memory();
             }
+            if !self.tracker.quiet() {
+                self.flush();
+            }
             self.tracker.emit(&list);
+            if !together {
+                self.flush();
+                self.materialize(&list);
+            }
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
             match work {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
-                Work::Groups { count } => list.DispatchMesh(count, 1, 1),
+                Work::Groups { count } => {
+                    // A measurement, never for play (`POLKA_PROBE_ONE_GROUP=1`): each mesh draw runs one group, so the clock shows what a draw
+                    // costs by itself, apart from its groups. Either way the groups asked for are counted and said now and then.
+                    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    static GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let one = *ONE.get_or_init(|| std::env::var("POLKA_PROBE_ONE_GROUP").is_ok_and(|v| v.trim() == "1"));
+                    let groups = GROUPS.fetch_add(u64::from(count), Relaxed) + u64::from(count);
+                    let draws = DRAWS.fetch_add(1, Relaxed) + 1;
+                    if draws % 500_000 == 0 {
+                        let (together, orders) = batched_so_far();
+                        tracing::info!("PC renderer: mesh draws so far {draws}, their groups {groups}, {:.1} a draw; {together} went together in {orders} orders", groups as f64 / draws as f64);
+                    }
+                    let groups = if one { count.min(1) } else { count };
+                    if !together || !self.batched(made, groups) {
+                        self.materialize(&list);
+                        list.DispatchMesh(groups, 1, 1)
+                    }
+                }
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
             }
             slow::is_over(began, || format!("to draw with {} ({work:?})", made.past()));
@@ -1261,9 +1528,6 @@ impl Recorder {
                 return;
             }
             self.tracker.emit(&list);
-            if super::pt::requested() && let Some(hash) = self.hashes()[0] {
-                super::pt::observe(hash, pipe == Pipe::Async, groups, indirect);
-            }
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 self.reflect_nothing(&list, pipe);
@@ -1288,19 +1552,39 @@ impl Recorder {
                     }
                 }
             }
+            if super::pt::requested() && pipe == Pipe::Compute
+                && self.hashes()[0] == Some(0xf22a_76fc_b967_ee59)
+            {
+                self.pt_records(&list, made);
+            }
             if tryout::on() && pipe == Pipe::Compute {
                 self.try_out(&list, made, groups, indirect);
             }
             let began = slow::begins();
-            match indirect {
-                None => list.Dispatch(groups[0], groups[1], groups[2]),
-                Some(address) => {
-                    if !self.indirect(&list, 2, address) {
-                        return;
+            let trace = super::pt::requested() && matches!(self.hashes()[0], Some(0xa1b2_0bc4_7e3c_9597 | 0x191e_caed_66ee_a3b1));
+            let replaced = trace && self.sun_pass(&list, made, pipe, indirect, false);
+            if !replaced {
+                match indirect {
+                    None => list.Dispatch(groups[0], groups[1], groups[2]),
+                    Some(address) => {
+                        if !self.indirect(&list, 2, address) { return; }
                     }
                 }
+                if trace { self.sun_pass(&list, made, pipe, indirect, true); }
+                if self.gi_scene.is_some() && pipe == Pipe::Compute {
+                    self.gi_after(&list, made, indirect);
+                }
+            } else {
+                self.tally.indirect += 1;
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
+            // Count recorded work only: the no-rays and RR paths can omit a dispatch.
+            if super::pt::requested() && !replaced
+                && let Some(hash) = self.hashes()[0]
+                && let Some(sample) = super::pt::observe(hash, pipe == Pipe::Async, groups, indirect)
+            {
+                self.pt_census(hash, sample, pipe, &made.plan, groups, indirect);
+            }
             if listing::on() {
                 let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
                 self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
@@ -1500,6 +1784,17 @@ impl Recorder {
             r.why("arguments of the card's outside the space");
             return false;
         };
+        // A measurement, never for play (`POLKA_PROBE_NO_INDIRECT=1`): the draws whose numbers the card holds are left out, so the clock
+        // shows their share. They are counted either way and said now and then.
+        static NONE_OF_THEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = COUNT.fetch_add(1, Relaxed) + 1;
+        if count % 1_000_000 == 0 {
+            tracing::info!("PC renderer: draws with the card's own numbers so far {count} (kind {kind} the last)");
+        }
+        if *NONE_OF_THEM.get_or_init(|| std::env::var("POLKA_PROBE_NO_INDIRECT").is_ok_and(|v| v.trim() == "1")) {
+            return true;
+        }
         // SAFETY: a live buffer, a signature of ours; the caller's list.
         unsafe { list.ExecuteIndirect(&r.signatures[kind], 1, buffer, at, None, 0) };
         self.tally.indirect += 1;
@@ -1750,6 +2045,7 @@ impl Recorder {
         }
         views[8] = ctx!(self, at::DEPTH);
         if self.targets_of != Some((views, colours)) {
+            self.flush();
             self.targets_of = None;
             self.targets.room();
             self.bound.clear();
@@ -1794,29 +2090,38 @@ impl Recorder {
         unsafe {
             let viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
             if self.fixed.viewport != Some(viewport) {
+                self.flush();
                 self.fixed.viewport = Some(viewport);
                 let [x, y, w, h, from, to] = viewport.map(f32::from_bits);
                 list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: from, MaxDepth: to }]);
             }
             let [x, y, w, h, ..] = viewport.map(f32::from_bits);
             let scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
+            // A measurement, never for play (`POLKA_PROBE_NO_PIXELS=1`): every draw of the title's keeps its geometry and fills one pixel, so
+            // the clock shows what the triangles cost apart from what the pixels do. The picture is wrong with it.
+            static NO_PIXELS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let scissor = if *NO_PIXELS.get_or_init(|| std::env::var("POLKA_PROBE_NO_PIXELS").is_ok_and(|v| v.trim() == "1")) { [0, 0, 1, 1] } else { scissor };
             if self.fixed.scissor != Some(scissor) {
+                self.flush();
                 self.fixed.scissor = Some(scissor);
                 let [left, top, right, bottom] = scissor;
                 list.RSSetScissorRects(&[RECT { left, top, right, bottom }]);
             }
             let blend: [u32; 4] = ctx!(self, at::BLEND_FACTOR);
             if self.fixed.blend != Some(blend) {
+                self.flush();
                 self.fixed.blend = Some(blend);
                 list.OMSetBlendFactor(Some(&blend.map(f32::from_bits)));
             }
             let stencil: u32 = ctx!(self, at::STENCIL);
             if self.fixed.stencil != Some(stencil) {
+                self.flush();
                 self.fixed.stencil = Some(stencil);
                 list.OMSetStencilRef(stencil & 0xff);
             }
             let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
             if self.fixed.bounds != Some(bounds) {
+                self.flush();
                 self.fixed.bounds = Some(bounds);
                 list.OMSetDepthBounds(f32::from_bits(bounds[0]), f32::from_bits(bounds[1]));
             }
@@ -1923,11 +2228,16 @@ impl Recorder {
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {
             if self.state != state.as_raw() as usize {
+                self.flush();
                 self.state = state.as_raw() as usize;
                 made.set(&list);
                 if n == 0 { self.tally.draw_states += 1 } else { self.tally.dispatch_states += 1 }
             }
             if self.sets[n].signature != signature.as_raw() as usize {
+                self.flush();
+                if n == 0 {
+                    self.unsent.set(0);
+                }
                 self.sets[n].anew(signature.as_raw() as usize);
                 self.tally.signatures += 1;
                 if n == 0 { list.SetGraphicsRootSignature(signature) } else { list.SetComputeRootSignature(signature) }
@@ -1951,12 +2261,35 @@ impl Recorder {
     #[inline]
     fn set(&mut self, list: &ID3D12GraphicsCommandList7, n: usize, param: u32, kind: Kind, value: u64) {
         let bit = 1u64 << param;
+        let code = match kind {
+            Kind::Constants => 1,
+            Kind::Shader => 2,
+            Kind::Unordered => 3,
+            Kind::Views => 0,
+        };
+        if n == 0 && code != 0 {
+            self.kinds[param as usize] = code;
+            if self.deferring {
+                self.touched.push((param, code, 0));
+                let set = &mut self.sets[0];
+                if set.valid & bit == 0 || set.values[param as usize] != value {
+                    set.valid |= bit;
+                    set.values[param as usize] = value;
+                    self.unsent.set(self.unsent.get() | bit);
+                }
+                return;
+            }
+        }
         let set = &mut self.sets[n];
         if set.valid & bit != 0 && set.values[param as usize] == value {
             return;
         }
         set.valid |= bit;
         set.values[param as usize] = value;
+        if n == 0 {
+            self.flush();
+            self.unsent.set(self.unsent.get() & !bit);
+        }
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         // SAFETY: a parameter of the root signature in place, of this kind (the plan is made with it), and a value for it.
         unsafe {
@@ -2119,9 +2452,23 @@ impl Recorder {
                 return slot;
             }
         }
+        // SAFETY: the caller's.
+        unsafe {
+            let c = self.cell_for_slot(n, i, entry);
+            self.slot_of_cell(n, i, entry, c)
+        }
+    }
+
+    /// [`Self::cell`], for one whose slot may be asked for next ([`Self::slot_of_cell`]): what was decoded to look it up serves for that too.
+    #[inline]
+    unsafe fn cell_for_slot(&mut self, n: usize, i: usize, entry: u32) -> Cell {
         self.last_view = None;
         // SAFETY: the caller's.
-        let c = unsafe { self.cell(n, i, entry) };
+        unsafe { self.cell(n, i, entry) }
+    }
+
+    /// [`Self::slot_of`] for a cell that [`Self::cell_for_slot`] has just given, with no other looked up since.
+    unsafe fn slot_of_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell) -> u32 {
         if c.slot != NONE {
             return c.slot;
         }
@@ -2169,9 +2516,9 @@ impl Recorder {
         }
         // SAFETY: the caller's.
         unsafe {
-            let c = self.cell(n, i, entry);
+            let c = self.cell_for_slot(n, i, entry);
             if c.va == 0 && c.slot == NONE {
-                let slot = self.slot_of(n, i, entry);
+                let slot = self.slot_of_cell(n, i, entry, c);
                 return self.r.views.va(slot);
             }
             c.va
@@ -2232,6 +2579,12 @@ impl Recorder {
     /// Room in the tables' buffer: its place there and where to write.
     fn room(&mut self, bytes: u64, align: u64) -> (u64, *mut u32) {
         debug_assert!(bytes <= PIECE);
+        // (What a batch took and left is free again, if nothing came behind it.)
+        if let Some((end, used)) = self.returned.take()
+            && self.piece.0 + self.piece.1 == end
+        {
+            self.piece.1 -= end - used;
+        }
         let mut at = self.piece.1.next_multiple_of(align);
         if at + bytes > PIECE {
             self.piece.0 = WORDS + self.r.pieces.take() * PIECE;
@@ -2293,11 +2646,11 @@ impl Recorder {
             }
             if halves.is_empty() && numbers.is_empty() {
                 for e in 0..count {
-                    let c = self.cell(n, i, e);
+                    let c = self.cell_for_slot(n, i, e);
                     let word = if c.short != 0 {
                         c.short
                     } else {
-                        let slot = self.slot_of(n, i, e);
+                        let slot = self.slot_of_cell(n, i, e, c);
                         r.views.word(slot, packed)
                     };
                     words.push(word);
@@ -2312,12 +2665,12 @@ impl Recorder {
                     while hi < halves.len() && halves[hi].1 < e {
                         hi += 1;
                     }
-                    let c = self.cell(n, i, e);
+                    let c = self.cell_for_slot(n, i, e);
                     let half = hi < halves.len() && halves[hi].1 == e;
                     let number = ni < numbers.len() && numbers[ni].1 == e;
                     let word = if half {
                         let twin = self.ring_slots(1);
-                        if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
+                        if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of_cell(n, i, e, c), packed) }
                     } else if number {
                         let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
                         if let Some((va, size)) = copy {
@@ -2325,12 +2678,12 @@ impl Recorder {
                             r.views.copied(slot, va, size);
                             slot
                         } else {
-                            r.views.slot_word(self.slot_of(n, i, e), packed)
+                            r.views.slot_word(self.slot_of_cell(n, i, e, c), packed)
                         }
                     } else if c.short != 0 {
                         c.short
                     } else {
-                        let slot = self.slot_of(n, i, e);
+                        let slot = self.slot_of_cell(n, i, e, c);
                         r.views.word(slot, packed)
                     };
                     words.push(word);
@@ -2457,8 +2810,23 @@ impl Recorder {
             let words = &words[..(w.count as usize).min(64)];
             match w.at {
                 WordsAt::Constants { param } => {
-                    if self.sets[n].has(param, words) {
+                    let has = self.sets[n].has(param, words);
+                    if n == 0 {
+                        self.kinds[param as usize] = 4;
+                        if self.deferring {
+                            self.touched.push((param, 4, words.len() as u32));
+                            if !has {
+                                self.unsent.set(self.unsent.get() | 1 << param);
+                            }
+                            return;
+                        }
+                    }
+                    if has {
                         return;
+                    }
+                    if n == 0 {
+                        self.flush();
+                        self.unsent.set(self.unsent.get() & !(1 << param));
                     }
                     if n == 0 {
                         list.SetGraphicsRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), 0);
@@ -2468,6 +2836,9 @@ impl Recorder {
                 }
                 WordsAt::View { param } => {
                     if self.sets[n].has(param, words) {
+                        if n == 0 && self.deferring {
+                            self.touched.push((param, 1, 0));
+                        }
                         return;
                     }
                     let (at, to) = self.room(256, 256);

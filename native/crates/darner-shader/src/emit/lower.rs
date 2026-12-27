@@ -831,6 +831,13 @@ struct Lower<'a> {
     /// ([`Self::exchange_pair`]) its second pair lies ([`Self::exchange_two`]).
     second_pair: Option<u32>,
     lane_batch: HashMap<(usize, usize), V>,
+    /// With `exchange` and `once_exchanges`: LDS dwords that each go to one exchange alone
+    /// ([`Self::once_dwords`]): the first, how many per console wave, and the group's console
+    /// waves; and how many of a wave's are given out.
+    once: Option<(u32, u32, u32)>,
+    once_used: u32,
+    /// Per IR block whether it may run more than once ([`cyclic_blocks`]).
+    cyclic: Vec<bool>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -2310,7 +2317,10 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// from the program's entry. The two host waves met there, or since the entry neither wrote; no
 /// write lies between that meeting and the next one kept either (a write's own meeting, and the
 /// one before a region that writes, always stay), so leaving it out joins two stretches between
-/// meetings that hold only reads, which need no order between the halves.
+/// meetings that hold only reads, which need no order between the halves. A meeting before a
+/// write (or a region that writes) is left out too where no LDS access at all lies after the
+/// last meeting kept on any way from the entry: the halves met there or have not touched LDS
+/// yet, so there is nothing to order the write with (`first_write_free`).
 ///
 /// `own_part`: every LDS write of the program goes to dwords no other thread writes
 /// (`by_hash::OWN_PART_LDS`). Two writes then need no order between the halves, a write and a
@@ -2363,7 +2373,15 @@ fn lds_left_out(
             let lowered = !inside[b].contains(&i);
             let used = lds_use(inst);
             let needed = match used {
-                LdsUse::Write => !own_part || since.read,
+                LdsUse::Write => {
+                    if own_part {
+                        since.read
+                    } else {
+                        // (after a meeting kept or the entry, with no access since, another
+                        // meeting orders nothing)
+                        since.read || since.write || !super::first_write_free()
+                    }
+                }
                 LdsUse::Read => since.write,
                 LdsUse::Barrier => {
                     if lowered && all[b] {
@@ -2384,7 +2402,8 @@ fn lds_left_out(
             since.read |= used == LdsUse::Read;
         }
         if m.exit {
-            let before_write = m.exit_writes && (!own_part || since.read);
+            let before_write = m.exit_writes
+                && if own_part { since.read } else { since.read || since.write || !super::first_write_free() };
             // (a region that only writes needs none for the writes before it, if all are own)
             let before_read = since.write && (!own_part || m.exit_reads);
             if before_write || before_read {
@@ -2417,6 +2436,39 @@ fn lds_left_out(
         walk(b, since_in[b], Some(&mut left));
     }
     left
+}
+
+/// Per IR block whether it may run more than once in a thread: a way leads from it back to it.
+/// Every block with an indirect exit anywhere, whose ways are not known.
+fn cyclic_blocks(st: &Structured, blocks: usize) -> Vec<bool> {
+    let n = blocks.min(st.exits.len());
+    if st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
+        return vec![true; blocks];
+    }
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut cyclic: Vec<bool> = (0..n)
+        .map(|b| {
+            let mut seen = vec![false; n];
+            let mut todo = succ(b);
+            while let Some(t) = todo.pop() {
+                if t >= n || t == b {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[t], true) {
+                    todo.extend(succ(t));
+                }
+            }
+            false
+        })
+        .collect();
+    cyclic.resize(blocks, true);
+    cyclic
 }
 
 /// The LDS accesses that may lie after the last meeting kept ([`lds_left_out`]).
@@ -3198,6 +3250,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut second_pair: Option<u32> = None;
+        let mut once_slots: Option<(u32, u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -3269,6 +3322,9 @@ impl<'a> Lower<'a> {
                         Some(a) => Some(a.all.clone()),
                         None => fixed.whole_blocks(x.st).map(<[bool]>::to_vec),
                     };
+                    if every.is_none() && LOCAL_WAVES.get() && std::env::var("POLKA_LOCAL_WAVES_REPORT").is_ok_and(|v| v.trim() == "1") {
+                        eprintln!("local waves: no blocks every lane runs");
+                    }
                     if let Some(all) = every {
                         let within = |blocks: &[bool]| {
                             p.blocks.iter().enumerate().all(|(b, blk)| {
@@ -3320,6 +3376,14 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
+                        if LOCAL_WAVES.get() && !(lds_ok || own_barriers) && std::env::var("POLKA_LOCAL_WAVES_REPORT").is_ok_and(|v| v.trim() == "1") {
+                            let tests = own_loop_tests(x.st).unwrap_or_default();
+                            let inside: Vec<String> = p.blocks.iter().enumerate().flat_map(|(b, blk)| {
+                                let (a, t) = (all.get(b).copied().unwrap_or(false), tests.get(b).copied().unwrap_or(false));
+                                blk.insts.iter().filter(|i| lds(i) && (!a || t)).map(move |i| format!("{}{}", i.name(), if a { "(test)" } else { "" })).collect::<Vec<_>>()
+                            }).collect();
+                            eprintln!("local waves: LDS in lane branches: {}", inside.join(" "));
+                        }
                         if lds_ok || own_barriers {
                             wave = 32;
                             split_lds = s.lds_dwords > 0 && group > 32 && !own_barriers;
@@ -3360,6 +3424,16 @@ impl<'a> Lower<'a> {
                                     if most > 1 {
                                         batch_slots = Some((s.lds_dwords, most));
                                         s.lds_dwords += most * group.div_ceil(64);
+                                    }
+                                }
+                                // dwords that one exchange alone writes, once: it needs no
+                                // second barrier before they are written anew
+                                if super::once_exchanges() && group > 32 && !own_barriers {
+                                    let waves = group.div_ceil(64);
+                                    let per = (8000u32.saturating_sub(s.lds_dwords) / waves).min(128);
+                                    if per >= 2 {
+                                        once_slots = Some((s.lds_dwords, per, waves));
+                                        s.lds_dwords += per * waves;
                                     }
                                 }
                             }
@@ -3523,6 +3597,9 @@ impl<'a> Lower<'a> {
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             second_pair: if LOCAL_WAVES.get() { None } else { second_pair },
             lane_batch: HashMap::new(),
+            once: if LOCAL_WAVES.get() { None } else { once_slots },
+            once_used: 0,
+            cyclic: cyclic_blocks(x.st, p.blocks.len()),
             own_bits,
             exchange,
             clane: None,
@@ -6180,10 +6257,23 @@ impl<'a> Lower<'a> {
             return Some(v);
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let zero = self.s.m.i32(0);
+        // A group of two host waves: the wave that holds the group's thread 0 takes 0 and the
+        // other 32, whichever threads the GPU gave each. No group memory and no group barrier.
+        if super::base_by_first_thread() && self.s.threads.is_some_and(|t| t.iter().product::<u32>() == 64) {
+            let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let (min, unsigned) = (self.s.m.i8(2), self.s.m.i8(1));
+            let least = self.s.op(e, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[flat, min, unsigned]);
+            let holds = self.s.m.cmp(e, pred::EQ, least, zero);
+            let k32 = self.s.m.i32(32);
+            let base = self.s.m.select(e, holds, zero, k32);
+            self.s.flags |= flags::WAVE_OPS;
+            self.wave_base = Some(base);
+            return Some(base);
+        }
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
         let ptr = self.s.m.element(e, lds, k);
-        let zero = self.s.m.i32(0);
         self.s.m.store(e, ptr, zero);
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
@@ -6272,6 +6362,23 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
+        if let Some(pair) = self.once_dwords(at, 2) {
+            // two dwords of this exchange's own: nothing writes them again, so the halves
+            // need not meet a second time
+            let cl = self.console_lane();
+            let (one, five) = (self.s.m.i32(1), self.s.m.i32(5));
+            let half = self.s.m.bin(at, Bin::LShr, cl, five);
+            let index = self.s.m.bin(at, Bin::Add, pair, half);
+            let lds = self.s.lds();
+            let ptr = self.s.m.element(at, lds, index);
+            self.s.m.store(at, ptr, mine);
+            self.group_sync(at);
+            let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+            let p0 = self.s.m.element(at, lds, pair);
+            let p1 = self.s.m.element(at, lds, k1);
+            let lo = self.s.m.load(at, p0);
+            return (lo, self.s.m.load(at, p1));
+        }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
         let cl = self.console_lane();
@@ -6297,6 +6404,30 @@ impl<'a> Lower<'a> {
     /// second pair of dwords they go through group memory together, in one meeting to give and
     /// one to have read; else one after the other.
     fn exchange_two(&mut self, at: usize, a: V, b: V) -> [(V, V); 2] {
+        if !self.local
+            && matches!(self.exchange, Some((_, false, _)))
+            && let Some(base) = self.once_dwords(at, 4)
+        {
+            // four dwords of this exchange's own: one meeting for both values
+            let cl = self.console_lane();
+            let (one, two, five) = (self.s.m.i32(1), self.s.m.i32(2), self.s.m.i32(5));
+            let half = self.s.m.bin(at, Bin::LShr, cl, five);
+            let lds = self.s.lds();
+            let second = self.s.m.bin(at, Bin::Add, base, two);
+            for (first, mine) in [(base, a), (second, b)] {
+                let index = self.s.m.bin(at, Bin::Add, first, half);
+                let ptr = self.s.m.element(at, lds, index);
+                self.s.m.store(at, ptr, mine);
+            }
+            self.group_sync(at);
+            return [base, second].map(|first| {
+                let k1 = self.s.m.bin(at, Bin::Add, first, one);
+                let p0 = self.s.m.element(at, lds, first);
+                let p1 = self.s.m.element(at, lds, k1);
+                let lo = self.s.m.load(at, p0);
+                (lo, self.s.m.load(at, p1))
+            });
+        }
         let slot = match (&self.exchange, self.second_pair) {
             (Some((slot, false, _)), Some(past)) if !self.local => Some((*slot, past)),
             _ => None,
@@ -6327,6 +6458,32 @@ impl<'a> Lower<'a> {
         // the slots are written again only after every thread read them
         self.group_sync(at);
         got
+    }
+
+    /// `n` LDS dwords of this thread's console wave (the first one's index) for the exchange made
+    /// in DXIL block `at`, which no other exchange writes. Only where the block runs once in a
+    /// thread: its dwords are then written once in a group's run, every thread reads them
+    /// behind the one barrier that follows the write, and nothing waits to write them anew.
+    /// None where the block may run again or the wave's dwords ran out: the caller then
+    /// takes the shared dwords and meets twice.
+    fn once_dwords(&mut self, at: usize, n: u32) -> Option<V> {
+        let (first, per, waves) = self.once?;
+        let b = self.ir_block(at);
+        if self.local || self.once_used + n > per || self.cyclic.get(b).copied().unwrap_or(true) {
+            return None;
+        }
+        let k = self.s.m.i32(first + self.once_used);
+        self.once_used += n;
+        if waves == 1 {
+            return Some(k);
+        }
+        let e = self.s.entry;
+        let thread = self.console_thread();
+        let six = self.s.m.i32(6);
+        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+        let per = self.s.m.i32(per);
+        let skip = self.s.m.bin(e, Bin::Mul, wave, per);
+        Some(self.s.m.bin(e, Bin::Add, k, skip))
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -7612,6 +7769,81 @@ impl<'a> Lower<'a> {
             117,
             &[x, lane],
         )
+    }
+
+    /// The lane read `inst` (`x` of console lane `lane`) of a console wave run as two host
+    /// waves, in a block every lane runs once, with the lane reads that follow it in the block
+    /// and whose values already stand (SSA: the same then as where the read is), of whichever
+    /// lanes: each lane that holds a value stores it to a dword of the read's own
+    /// ([`Self::once_dwords`]), the group meets once, and every lane loads them all. The later
+    /// reads take their value from here when their turn comes. None where the block may run
+    /// again or no dwords are left.
+    fn lane_reads_once(&mut self, inst: &Inst, x: V, lane: V) -> Option<V> {
+        let b = self.cur_ir;
+        if let Some(&r) = self.lane_batch.get(&(b, inst.machine.offset)) {
+            return Some(r);
+        }
+        let (_, per, _) = self.once?;
+        let room = per.saturating_sub(self.once_used) as usize;
+        if room == 0 || self.local || self.cyclic.get(b).copied().unwrap_or(true) {
+            return None;
+        }
+        let insts = &self.x.p.blocks[b].insts;
+        let at = insts.iter().position(|q| std::ptr::eq(q, inst)).unwrap_or(insts.len());
+        let mut batch: Vec<(usize, V, V)> = vec![(inst.machine.offset, x, lane)];
+        let src0 = self.src0.take();
+        for (j, q) in insts.iter().enumerate().skip(at + 1) {
+            if batch.len() == room {
+                break;
+            }
+            let in_section = self.sections.get(&b).is_some_and(|m| m.iter().any(|(&s, sec)| j >= s && j <= sec.end));
+            if q.name() != "v_readlane_b32" || in_section {
+                continue;
+            }
+            // (a value written between here and the read does not stand yet)
+            if let (Ok(xq), Ok(lq)) = (self.src(q, 0), self.src(q, 1)) {
+                batch.push((q.machine.offset, xq, lq));
+            }
+        }
+        self.src0 = src0;
+        let base = self.once_dwords(self.cur, batch.len() as u32)?;
+        let cl = self.console_lane();
+        let lds = self.s.lds();
+        let mut stored = vec![false; batch.len()];
+        for i in 0..batch.len() {
+            if stored[i] {
+                continue;
+            }
+            // the lane that holds these values gives them
+            let of = batch[i].2;
+            let is = self.s.m.cmp(self.cur, pred::EQ, cl, of);
+            let guarded = self.begin_guarded(Some(is));
+            for k in i..batch.len() {
+                if batch[k].2 != of {
+                    continue;
+                }
+                stored[k] = true;
+                let kk = self.s.m.i32(k as u32);
+                let index = self.s.m.bin(self.cur, Bin::Add, base, kk);
+                let ptr = self.s.m.element(self.cur, lds, index);
+                self.s.m.store(self.cur, ptr, batch[k].1);
+            }
+            self.end_guarded(guarded, &[]);
+        }
+        let c = self.cur;
+        self.group_sync(c);
+        let mut mine = x;
+        for (k, &(offset, _, _)) in batch.iter().enumerate() {
+            let kk = self.s.m.i32(k as u32);
+            let index = self.s.m.bin(c, Bin::Add, base, kk);
+            let ptr = self.s.m.element(c, lds, index);
+            let r = self.s.m.load(c, ptr);
+            self.lane_batch.insert((b, offset), r);
+            if k == 0 {
+                mine = r;
+            }
+        }
+        Some(mine)
     }
 
     /// `by_hash::BATCHED_LANE_READS`: the lane read `inst` (`x` of console lane `lane`) of a console
@@ -12696,6 +12928,9 @@ impl<'a> Lower<'a> {
                     if !self.all_lanes(self.cur_ir) {
                         need(self.cur_ir);
                         return Err("a lane read where not every lane runs");
+                    }
+                    if let Some(r) = self.lane_reads_once(inst, a, lane) {
+                        return int(self, r);
                     }
                     if self.batch_slots.is_some() {
                         let r = self.lane_reads(inst, a, lane);

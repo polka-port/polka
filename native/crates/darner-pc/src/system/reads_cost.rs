@@ -26,16 +26,16 @@ struct One {
     packing: Packing,
 }
 
-fn folder(name: &str, usual: &str) -> PathBuf {
-    std::env::var_os(name).map_or_else(|| usual.into(), Into::into)
+fn folder(name: &str, what: &str) -> PathBuf {
+    std::env::var_os(name).unwrap_or_else(|| panic!("{name} names {what}")).into()
 }
 
 fn game() -> PathBuf {
-    folder("POLKA_TEST_GAME", r"C:\Games\GTA6_Xbox_v1.0.2.1")
+    folder("POLKA_TEST_GAME", "the folder of the game")
 }
 
 fn kept() -> PathBuf {
-    folder("POLKA_TEST_STORE", r"C:\Games\Polka-Native\home\cache\dstorage")
+    folder("POLKA_TEST_STORE", "the folder of kept textures (cache\\dstorage)")
 }
 
 fn open(path: &Path, name: &str) -> &'static File {

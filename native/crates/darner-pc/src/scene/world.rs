@@ -57,6 +57,19 @@ pub(super) trait World {
     /// Removes what the title may remove (its own pedestrians and traffic)
     /// within `radius` of `at`.
     fn clear_area(&self, _at: [f32; 3], _radius: f32) {}
+    /// The vehicles near a ped, those that are there.
+    fn nearby_vehicles(&self, _ped: Ped) -> Vec<Ped> {
+        Vec::new()
+    }
+    /// The ped sits at the wheel at once, with no walk to the door.
+    fn seat(&self, _ped: Ped, _car: Ped) {}
+    /// Radians, 0 north.
+    fn heading(&self, _of: Ped) -> f32 {
+        0.0
+    }
+    /// What it has along x and y is set; along z it keeps its own.
+    fn drive_at(&self, _car: Ped, _x: f32, _y: f32) {}
+    fn turn_at(&self, _car: Ped, _radians_a_second: f32) {}
     /// Where the picture on the screen is taken from; `None` when the world
     /// cannot say.
     fn camera(&self) -> Option<[f32; 3]> {
@@ -177,6 +190,43 @@ impl World for Natives<'_> {
         ] {
             self.call(native, &mut cells(&[u64::from(0f32.to_bits())]), 1, 0);
         }
+    }
+    /// The native writes the address of an array of the title's into the cells it is given: 40 bytes of head (the count at +16),
+    /// then 16 bytes an entity. (PengVIn's reading, crates/pengvin-runtime/src/route/rush_hour.rs.)
+    fn nearby_vehicles(&self, ped: Ped) -> Vec<Ped> {
+        let mut result = cells(&[]);
+        let address = result.0.as_mut_ptr() as u64;
+        self.call(Native::GetPedNearbyVehicles, &mut cells(&[ped[0], ped[1], address]), 3, 0);
+        let array = result.0[0] as usize;
+        if array < 0x1_0000 || array % 8 != 0 {
+            return Vec::new();
+        }
+        // SAFETY: the title's own array, as it just gave it, read on its script thread.
+        let count = unsafe { ((array + 16) as *const u64).read_unaligned() };
+        if !(1..=512).contains(&count) {
+            return Vec::new();
+        }
+        (0..count.min(48) as usize)
+            // SAFETY: as above, within the count the head gives.
+            .map(|i| unsafe { [((array + 40 + 16 * i) as *const u64).read_unaligned(), ((array + 48 + 16 * i) as *const u64).read_unaligned()] })
+            .filter(|&e| e != ped && e != [0, 0] && self.call(Native::DoesEntityExist, &mut cells(&e), 2, 1).0[0] & 0xFF != 0)
+            .collect()
+    }
+    fn seat(&self, ped: Ped, car: Ped) {
+        self.call(Native::SetPedIntoVehicle, &mut cells(&[ped[0], ped[1], car[0], car[1], u64::from(u32::MAX)]), 5, 0);
+    }
+    fn heading(&self, of: Ped) -> f32 {
+        f32::from_bits(self.call(Native::GetEntityHeading, &mut cells(&of), 2, 1).0[0] as u32)
+    }
+    fn drive_at(&self, car: Ped, x: f32, y: f32) {
+        let was = self.call(Native::GetEntityVelocity, &mut cells(&[car[0], car[1], u64::from(u32::MAX)]), 3, 2);
+        // The car is held to the road: it never rises, and falls faster each tick it is off the ground.
+        let fall = (f32::from_bits(was.0[1] as u32).min(0.0) - 4.0).max(-40.0);
+        let v = vector([x, y, fall]);
+        self.call(Native::SetEntityVelocity, &mut cells(&[car[0], car[1], v[0], v[1]]), 4, 0);
+    }
+    fn turn_at(&self, car: Ped, radians_a_second: f32) {
+        self.call(Native::SetEntityAngularVelocity, &mut cells(&[car[0], car[1], 0, u64::from(radians_a_second.to_bits())]), 4, 0);
     }
     /// The vector in two cells, then the radius and the flag (`0x0B5C0583`,
     /// the one seen to clear vehicles).

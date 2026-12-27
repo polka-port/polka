@@ -258,7 +258,15 @@ impl State {
         let earlier = self.generated.earlier.take().filter(|_| !held_up(took, frames::usual()));
         let mut inputs = (each > 0).then(generate::take).flatten().filter(|_| !plain).and_then(|i| i.view.map(|view| (i, view)));
         let number = self.number + 1;
-        let beside = self.goes_beside(inputs.is_some());
+        if super::super::labels::scheduling() {
+            tracing::info!("schedule screen={number}");
+        }
+        let sun_view = super::super::recorder::pt_sun::viewing();
+        // With generation off, shows() consumes the same retained depth copies
+        // and private picture used by the existing late queue.
+        static TAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let warp_only = each == 0 && *TAIL.get_or_init(|| std::env::var("POLKA_TAIL_BESIDE").is_ok_and(|s| s.trim() == "1")) && warp::wanted();
+        let beside = !sun_view && self.goes_beside(inputs.is_some() || warp_only);
         let mut of_it = self.pictures(of, inputs.as_ref().map_or(0, |_| ours), number, beside);
         if inputs.is_some()
             && let Err(why) = &of_it
@@ -321,6 +329,10 @@ impl State {
             let copies: Vec<_> = std::iter::once((texture, &pictures.real, of.size)).chain(over.filter(|_| m.is_none())).collect();
             // SAFETY: an open list of ours; all are at home, and kept with the list.
             unsafe { copied(&list, &copies) };
+            if sun_view {
+                // SAFETY: graphics queue, the copy is at home and retained by this flight.
+                unsafe { super::super::recorder::pt_sun::display(&list, &pictures.real) };
+            }
         }
         let pictures = pictures.clone().unwrap_or_else(|| {
             let over = of.over.map(|(t, format, _)| (t.resource.clone(), size_of_it(t), *format));
@@ -347,6 +359,10 @@ impl State {
                 late.air.all[m].keeps.append(&mut keeps);
                 let before = late.air.n;
                 late.air.fly(m, &late.queue)?;
+                if warp_only && turned.is_some() {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::info!("POLKA_TAIL_BESIDE: Frame Warp submitted beside the next frame without generation"));
+                }
                 late.last = true;
                 // (So the next frame's lists begin behind the work of the one before this: nothing it still reads is written again.)
                 late.keeps_back(&self.queue, before)?;

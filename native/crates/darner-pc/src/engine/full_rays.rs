@@ -10,9 +10,9 @@
 //! can be found ([`PICK`]).
 //!
 //! It costs the card about four times the reflections' rays. `POLKA_FULL_RAYS=0` leaves them at half. Every ray is traced, as Beer RR has it.
-//! `POLKA_RAYS_ON_SCREEN=1` looks for a ray in the picture first, as the title does (0.8 ms of 29 less on an RTX 5070 Ti at 1440p): that pass
-//! is another program, behind which mirrored light was not made as bright as the engine makes it (`rr::energy`), and a mirror showed only what
-//! the screen shows.
+//! `POLKA_RAYS_ON_SCREEN=1` keeps the engine's screen-first choice for opaque reflections. Both prepasses supply the
+//! ownership texture for brightness weighting. Screen hits can still miss objects outside the picture.
+//! `POLKA_OPAQUE_REACH` selects the first distance in each matching row independently of water and glass.
 //!
 //! (From VODKA's `beer.rs` and LarpSandwich's `engine/reflections.rs`: Fidelity, Foxhound's Beer RR and larp-rt-ultra; GPL-3.0-or-later.)
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -43,9 +43,12 @@ const FREE: (usize, [u8; 16]) = (0x0358_D170, [0x41, 0x57, 0x41, 0x56, 0x41, 0x5
 /// Three pointers each: the lists of tiles before and behind the enlarging, and their views.
 const LISTS: [(usize, usize); 2] = [(0x0876_E640, 0x0876_E680), (0x0876_E660, 0x0876_E6A0)];
 
-/// Where the choice of the first pass is, as the engine has it and as ours.
-pub(crate) fn pick() -> (usize, [u8; 3], [u8; 3]) {
-    (PICK, LOOKS_FIRST, TRACES_ALL)
+/// Only undo a first-pass override this run actually installed. In particular
+/// F12 must leave the engine's screen-first path alone in both directions.
+static FORCED_TRACE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn pick() -> Option<(usize, &'static [u8], &'static [u8])> {
+    FORCED_TRACE.load(Acquire).then_some((PICK, &LOOKS_FIRST[..], &TRACES_ALL[..]))
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -173,10 +176,10 @@ pub(crate) unsafe fn install(base: usize) {
         tracing::info!("raw reflections: traced at half of each side (POLKA_FULL_RAYS=0)");
         return;
     }
-    // SAFETY: by contract; all of it is compared before anything is changed.
     let all = !says("POLKA_RAYS_ON_SCREEN", false);
+    // SAFETY: by contract; all of it is compared before anything is changed.
     match unsafe { place(base, all) } {
-        Ok(()) => tracing::info!("raw reflections: traced for every pixel that is drawn; {}", if all { "every ray is traced" } else { "a ray is looked for in the picture first (POLKA_RAYS_ON_SCREEN=1)" }),
+        Ok(()) => tracing::info!("raw reflections: traced for every pixel that is drawn; {}", if FORCED_TRACE.load(Acquire) { "every ray is traced" } else { "the engine can look for opaque hits on screen first" }),
         Err(why) => tracing::warn!("raw reflections: the engine traces them at half of each side: {why}"),
     }
 }
@@ -185,26 +188,37 @@ pub(crate) unsafe fn install(base: usize) {
 /// (What they bound is not read from the engine's code yet: things come into the reflections at about that distance from the camera.)
 const REACH: usize = 0xDC;
 const REACH_TITLE: f32 = 50.0;
-/// Without `POLKA_RAY_REACH`, in metres.
-const REACH_USUAL: &str = "50";
+/// A solid-surface override wins over the global distance for the first entry only.
+fn distances(global: Option<&str>, solid: Option<&str>) -> Result<[f32; 3], String> {
+    let read = |key: &str, text: &str| {
+        match text.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() => Ok(v.clamp(REACH_TITLE, REACH_MOST)),
+            _ => Err(format!("{key}={text:?} must be a finite distance")),
+        }
+    };
+    let all = global.map(|v| read("POLKA_RAY_REACH", v)).transpose()?.unwrap_or(REACH_TITLE);
+    let opaque = solid.map(|v| read("POLKA_OPAQUE_REACH", v)).transpose()?.unwrap_or(all);
+    Ok([opaque, all, all])
+}
 const REACH_MOST: f32 = 500.0;
 
-/// `POLKA_RAY_REACH=<metres>` (150 without it; 50 is the title's and leaves the table alone): the rows' three distances.
+/// Both distances default to the title's 50 metres. Only known unmodified rows are eligible.
 ///
 /// # Safety
 /// As [`install`].
 pub(crate) unsafe fn reach(base: usize) {
-    let text = std::env::var("POLKA_RAY_REACH").unwrap_or_else(|_| REACH_USUAL.into());
-    let asked = match text.trim().parse::<f32>() {
-        Ok(v) if v.is_finite() && v > REACH_TITLE => v.min(REACH_MOST),
-        Ok(_) => return,
+    let global = std::env::var("POLKA_RAY_REACH").ok();
+    let solid = std::env::var("POLKA_OPAQUE_REACH").ok();
+    let asked = match distances(global.as_deref(), solid.as_deref()) {
+        Ok(v) if v == [REACH_TITLE; 3] => return,
+        Ok(v) => v,
         Err(error) => {
-            tracing::warn!("reflections' reach: POLKA_RAY_REACH={text:?} is not a number ({error}); it stays the title's");
+            tracing::warn!("reflections' reach: {error}, keeping engine distances");
             return;
         }
     };
-    let bytes = |v: f32| -> [u8; 12] { [v.to_le_bytes(), v.to_le_bytes(), v.to_le_bytes()].concat().try_into().expect("twelve bytes") };
-    let (title, ours) = (bytes(REACH_TITLE), bytes(asked));
+    let bytes = |v: [f32; 3]| -> [u8; 12] { v.map(f32::to_le_bytes).concat().try_into().expect("twelve bytes") };
+    let (title, ours) = (bytes([REACH_TITLE; 3]), bytes(asked));
     let mut rows = 0;
     for n in 0..=CONSOLES {
         let at = base + ROWS + n * ROW + REACH;
@@ -219,7 +233,7 @@ pub(crate) unsafe fn reach(base: usize) {
             }
         }
     }
-    tracing::info!("reflections' reach: {rows} rows of the title's table say {asked} m where they said {REACH_TITLE}");
+    tracing::info!("reflections' reach: {rows} rows changed, requested solid/water/glass {asked:?} m");
 }
 
 /// # Safety
@@ -255,10 +269,13 @@ unsafe fn place(base: usize, all: bool) -> Result<(), String> {
             }
         }
         ((base + ENLARGE) as *mut u8).write_volatile(0);
-        READY.store(true, Release);
-        if all && let Err(e) = darner_loader::patch(base + PICK, &LOOKS_FIRST, &TRACES_ALL) {
-            tracing::warn!("raw reflections: rays are looked for in the picture first: {e}");
+        if all {
+            match darner_loader::patch(base + PICK, &LOOKS_FIRST, &TRACES_ALL) {
+                Ok(()) => FORCED_TRACE.store(true, Release),
+                Err(e) => tracing::warn!("raw reflections: rays are looked for in the picture first: {e}"),
+            }
         }
+        READY.store(true, Release);
     }
     Ok(())
 }
@@ -266,6 +283,17 @@ unsafe fn place(base: usize, all: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_reach_preserves_the_other_two_distances() {
+        assert_eq!(distances(None, None).unwrap(), [50.0; 3]);
+        assert_eq!(distances(None, Some("100")).unwrap(), [100.0, 50.0, 50.0]);
+        assert_eq!(distances(Some("120"), None).unwrap(), [120.0; 3]);
+        assert_eq!(distances(Some("90"), Some("999")).unwrap(), [500.0, 90.0, 90.0]);
+        assert_eq!(distances(None, Some("-1")).unwrap(), [50.0; 3]);
+        assert!(distances(None, Some("NaN")).is_err());
+        assert!(distances(Some("inf"), None).is_err());
+    }
 
     #[test]
     fn what_is_one_is_freed_once() {

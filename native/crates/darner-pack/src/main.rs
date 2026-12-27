@@ -70,7 +70,16 @@ fn run() -> Result<(), String> {
     let refused = Mutex::new(Vec::new());
     std::panic::set_hook(Box::new(|_| {}));
     let began = Instant::now();
-    let (out, work) = (std::path::Path::new(to), std::path::PathBuf::from(format!("{to}.work")));
+    let on = |key: &str| std::env::var(key).is_ok_and(|v| v.trim() == "1");
+    let (loads, alu, sink) = (on("POLKA_LOCAL_LOADS"), on("POLKA_LOCAL_ALU"), on("POLKA_SINK_LOADS"));
+    if (loads || alu || sink) && (!card.nvidia || card.lanes != 32) {
+        return Err("POLKA_LOCAL_LOADS, POLKA_LOCAL_ALU and POLKA_SINK_LOADS are for the NVIDIA pack alone".to_owned());
+    }
+    darner_shader::emit::moon_pack::configure(loads, alu, sink);
+    println!("POLKA_LOCAL_LOADS={loads} POLKA_LOCAL_ALU={alu} POLKA_SINK_LOADS={sink}");
+    // (Its own work folder: what was made without them is not taken for made with them.)
+    let suffix = if loads || alu || sink { format!(".moon{}{}{}", u8::from(loads), u8::from(alu), u8::from(sink)) } else { String::new() };
+    let (out, work) = (std::path::Path::new(to), std::path::PathBuf::from(format!("{to}.work{suffix}")));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let said = std::cell::Cell::new(0);
     let went = make(
@@ -100,6 +109,7 @@ fn run() -> Result<(), String> {
     let mut why: BTreeMap<&str, usize> = BTreeMap::new();
     went.missing.iter().for_each(|m| *why.entry(&m.why).or_default() += 1);
     println!("ours compiled by DXC {}", darner_pack::DXC);
+    println!("blocks reordered [loads, arithmetic], programs with loads sunk: {:?} (every translation counted, retries too)", darner_shader::emit::moon_pack::changed_blocks());
     println!("{} not made", went.missing.len());
     why.iter().for_each(|(why, n)| println!("  {n}: {why}"));
     let refused = refused.into_inner().unwrap_or_else(|e| e.into_inner());

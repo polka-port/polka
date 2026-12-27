@@ -1057,6 +1057,7 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
             self.road_normals();
+            self.m.moon_schedule();
             let used = self.m.usage();
             // (A skip is a wave operation the lowering knew nothing of.)
             if used.wave_ops {
@@ -1076,6 +1077,7 @@ impl Shader {
             }
         } else {
             self.road_normals();
+            self.m.moon_schedule();
         }
         let mut resources = None;
         let mut bindings = Vec::new();

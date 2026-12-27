@@ -634,7 +634,7 @@ impl Views {
         }
     }
 
-    fn raw(&self, slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {
+    pub(super) fn raw(&self, slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,

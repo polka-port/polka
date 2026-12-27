@@ -774,8 +774,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             map.i32(c"Reset", i32::from(reset || fresh));
             map.u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+            super::clock::part(list, named.0, named.1);
             // SAFETY: an open list of ours; the feature and the textures stay for as long as the card needs them.
             let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
+            super::clock::part(list, super::clock::RR_AFTER, "after the upscaler: sharpening, copies for frame generation");
             if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
         };
         done = (|| {
@@ -793,6 +795,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                         kinds: super::neural::wants_kinds(),
                     };
                     let refused = |why| (true, why);
+                    super::clock::part(list, super::clock::RR_GUIDES, "our guides for Ray Reconstruction");
                     let guides = rr::guides(&renderer.device, list, found, &with, render).map_err(refused)?;
                     if asked.rays.is_none() {
                         asked.rays = Some(feature(ngx, asked.flags, list.as_raw(), most, output, auto_exposure, true).map_err(refused)?);
@@ -876,7 +879,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies), kinds.take());
     };
     // SAFETY: the caller's.
-    unsafe { r.aside_as(named, &used, record) };
+    let recorded = unsafe { r.aside_as(named, &used, record) };
+    if recorded && named.0 == super::clock::RAYS && super::labels::scheduling_after_rr(true) {
+        let ids: Vec<_> = used.iter().map(|t| t.id).collect();
+        tracing::info!("schedule rr={} frame={frame} output={} textures={ids:?}", r.last(), out.id);
+    }
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);
     }

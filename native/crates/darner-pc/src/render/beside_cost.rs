@@ -545,8 +545,20 @@ fn frames_with(gpu: &Gpu, scene: &Scene, load: &mut Load, way: Way, what: What, 
     for n in 0..count + RING {
         let place = n % RING;
         if n >= RING {
-            // SAFETY: a fence of ours; without an event the call itself waits.
-            unsafe { [&ready, &done].iter().for_each(|f| f.SetEventOnCompletion((n - RING + 1) as u64, Default::default()).unwrap()) };
+            let target = (n - RING + 1) as u64;
+            let since = Instant::now();
+            for (name, fence) in [("graphics", &ready), ("tail", &done)] {
+                loop {
+                    // SAFETY: the fence stays alive through the measurement.
+                    let completed = unsafe { fence.GetCompletedValue() };
+                    assert_ne!(completed, u64::MAX, "device lost waiting for {name} frame {target}");
+                    if completed >= target {
+                        break;
+                    }
+                    assert!(since.elapsed().as_secs() < 10, "timeout waiting for {name} frame {target}, completed {completed}");
+                    std::thread::yield_now();
+                }
+            }
             if n - RING >= begins {
                 let ms = |ticks: u64| ticks as f64 / stamps.rate;
                 let own = stamps.of(place, 0);
@@ -693,6 +705,11 @@ fn what_each_model_costs() {
 #[test]
 #[ignore = "a measurement, with NVIDIA's files"]
 fn what_the_rays_gain_beside_the_next_frame() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/measurements");
+    std::fs::create_dir_all(&dir).expect("create measurement directory");
+    let _exclusive = std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0)
+        .open(dir.join("gpu-trial.lock")).expect("cannot lock GPU trial directory, another measurement may be running");
     let Some(gpu) = begins() else { return };
     let scene = Scene::new(&gpu);
     let mut load = Load::new(&gpu);
@@ -706,7 +723,9 @@ fn what_the_rays_gain_beside_the_next_frame() {
             ("the frame's own work alone", Way::Nowhere, Rays::No),
             ("all on the engine's queue", Way::Graphics, Rays::Own),
             ("as now: only the rest beside", beside, Rays::Own),
-            ("the rays beside as well", beside, Rays::Late),
+            ("RR and tail on compute, join after the next frame's first block", Way::Halfway, Rays::Late),
+            ("RR and tail on another direct queue", Way::Second, Rays::Late),
+            // Omit the unbounded lead variant after a device loss during measurement.
         ] {
             let c = frames_with(&gpu, &scene, &mut load, way, What::All, pieces, 150, rays);
             println!(

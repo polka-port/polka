@@ -162,10 +162,19 @@ impl Pack {
         Self { others: folder, ..self }
     }
 
+    /// The folder of such programs: the one `DARNER_PC_RENDER_SWAP` names (`0` or nothing: none), else `swap` beside the program where there is one.
+    pub(crate) fn swap_folder() -> Option<PathBuf> {
+        match std::env::var_os("DARNER_PC_RENDER_SWAP") {
+            Some(named) if named.is_empty() || named == "0" => None,
+            Some(named) => Some(named.into()),
+            None => std::env::current_exe().ok()?.parent().map(|p| p.join("swap")).filter(|f| f.is_dir()),
+        }
+    }
+
     fn other(&self, hash: u64, stage: Stage) -> Option<Code> {
         let file = self.others.as_ref()?.join(format!("{hash:016x}.{}.dxil", name(stage).replace(' ', "-")));
         let map = Map::of(&file).ok()?;
-        tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
+        tracing::info!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
         Some(Code { at: 0, len: map.len, map: Arc::new(map) })
     }
 

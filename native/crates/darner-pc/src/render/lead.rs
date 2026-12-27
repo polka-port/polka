@@ -307,13 +307,14 @@ pub(super) fn waits(frame: u64) {
     COUNTS[4].fetch_add((lead().lead * 1000.0) as u64, Relaxed);
 }
 
-/// What was counted since the last line; none if there was nothing, or the wait is not ours.
+/// What was counted since the last line; none if there was nothing. (With the driver's wait too: how the two compare is seen in this alone.)
 pub(super) fn line() -> Option<String> {
     let [frames, worked, stood, waited, leads, late] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     let each = |us: u64| us as f64 / 1000.0 / frames.max(1) as f64;
-    (frames > 0 && super::reflex::ours()).then(|| {
+    (frames > 0).then(|| {
         format!(
-            "lead: {frames} frames; in each the card worked {:.1} ms and stood {:.2}, its tick waited {:.1} ms and began {:.1} ms before the card was through with the one before, and {:.1} ms before it was through with its own",
+            "lead: the wait is {} now; {frames} frames; in each the card worked {:.1} ms and stood {:.2}, its tick waited {:.1} ms and began {:.1} ms before the card was through with the one before, and {:.1} ms before it was through with its own",
+            if super::reflex::ours() { "ours" } else { "the driver's, or none" },
             each(worked),
             each(stood),
             each(waited),

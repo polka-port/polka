@@ -151,6 +151,9 @@ pub(super) fn shown() {
         SHOWN.one(took);
         if world_drawn() {
             crate::engine::jobs::frame(took);
+            if let Some([used, room, _]) = super::card::memory() {
+                crate::system::breath::tick(used, room);
+            }
         }
         let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn());
         let past = rate.one(now, drawn);

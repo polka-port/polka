@@ -3,7 +3,7 @@
 Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
 through a renderer written for it. There is no translation layer in between.
 
-Release candidate: [Polka v1.1.8-rc5](https://github.com/tomk134/polka/releases/tag/v1.1.8-rc5-native) (not everything in it has been run yet). Latest full release: [Polka v1.1.7](https://github.com/tomk134/polka/releases/tag/v1.1.7-native).
+Latest release: [Polka v1.1.8](https://github.com/polka-port/polka/releases/tag/v1.1.8-native).
 
 Community: [Fluxer](https://fluxer.gg/9Ef1mNl0).
 
@@ -93,6 +93,8 @@ are taken. `POLKA_LIGHT=off`: bounced light as the game has it. `POLKA_LIGHT=cri
 can come and go). `POLKA_RR_SPECULAR_MOTION=1`: Ray Reconstruction is told again how mirrored things moved (off since rc3: grain on glass
 and metal while moving). `POLKA_PATH_TRACING=1`: the first step of path traced light after VIPT: the game's passes it needs are looked for and written in the
 log; nothing is drawn with them yet. `POLKA_PINS_FOLLOW=1`: markers pinned to the world go along with it in generated pictures (texts on the screen may stand double).
+`POLKA_OWN_WAIT_ALWAYS=0`: without generated pictures the driver waits before a tick again (since v1.1.8 the wait is ours there too).
+`DARNER_PC_RENDER_SWAP=0`: the shaders of `bin\swap` (hand-written ones in the place of translated ones) are left out.
 `POLKA_RAYS_ON_SCREEN=1`: reflections look in the picture first (a little faster, worse mirrors). `POLKA_OWN_RAYS=0`: glass and water without
 the pass that gives each point its own ray. `POLKA_RR_TRIAL=1`: for finding faults: every six seconds one part of what is done for mirrored
 light is left out, and the log says which.

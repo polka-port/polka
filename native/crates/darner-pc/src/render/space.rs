@@ -1362,8 +1362,13 @@ impl Space {
     /// of the card. The rest it reads too (lists of things placed in the world, for one, some thousands a frame): that is ordinary memory for
     /// the processor and other memory for the card, which gets there what the engine is done with ([`Self::written_back`]).
     pub(crate) fn arena(&self, address: u64, len: u64, named: u64, read: u64) -> Result<usize, String> {
-        if address % GRANULE != 0 || !Self::holds(address, len) || address / STEP != (address + len - 1) / STEP {
-            return Err(format!("an arena of {len} bytes at {address:#x} does not begin on a granule of one window"));
+        // (It may lie across the border of two windows: the title's allocator puts it there about one start in ten, and a run of tiles
+        // ends at a window's end.)
+        if address % GRANULE != 0 || !Self::holds(address, len) {
+            return Err(format!("an arena of {len} bytes at {address:#x} does not begin on a granule"));
+        }
+        if len == 0 || named > len {
+            return Err(format!("an arena of {len} bytes cannot have {named} named bytes here"));
         }
         let tiles = len.div_ceil(GRANULE);
         let mut b = self.lock();
@@ -1386,7 +1391,15 @@ impl Space {
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
         for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
-            runs.push(Run { window: address / STEP, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: 0, tiles: count as u32 });
+            let (mut at, mut done) = (address + tile * GRANULE, 0u64);
+            while done < count {
+                let room = (STEP - at % STEP) / GRANULE;
+                let now = room.min(count - done);
+                self.window(at / STEP)?;
+                runs.push(Run { window: at / STEP, earlier: 0, to: (at % STEP / GRANULE) as u32, heap, from: done as u32, tiles: now as u32 });
+                at += now * GRANULE;
+                done += now;
+            }
             for t in 0..count {
                 b.places.insert(from + tile + t, (heap, t as u32));
                 runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: t as u32, tiles: 1 }));
@@ -1425,15 +1438,30 @@ impl Space {
 
     /// An address below [`SHORT`] that means the same bytes: the address itself where it is one. `None`: they have none (the title's own
     /// memory shown in place has one address only, and the window over that shows nothing).
+    /// The short address of the frames' data (0: it has none): what the engine counts places in its tables of materials from.
+    /// Whether the frames' data lies in one window, so that one address of the card's reaches all of it.
+    pub(crate) fn arena_whole(&self) -> bool {
+        self.arena.get().is_some_and(|b| b.address / STEP == (b.address + b.len - 1) / STEP)
+    }
+
+    pub(crate) fn arena_address(&self) -> u64 {
+        self.arena.get().map_or(0, |b| b.address)
+    }
+
+    pub(crate) fn arena_short(&self) -> u64 {
+        self.arena.get().map_or(0, |b| b.short)
+    }
+
     pub(crate) fn short(&self, address: u64, len: u64) -> Option<u64> {
         if self.shown(address).is_some() {
             return None;
         }
-        if address + len <= SHORT {
+        if address.checked_add(len)? <= SHORT {
             return Some(address);
         }
         if let Some(b) = self.arena.get()
             && address.wrapping_sub(b.address) < b.named
+            && len <= b.named - (address - b.address)
         {
             return (b.short != 0).then(|| b.short + (address - b.address));
         }
@@ -1479,18 +1507,23 @@ impl Space {
         };
         let mut runs = Vec::new();
         for (k, g) in (first..first + u64::from(count)).enumerate() {
-            second.at.entry(g).or_default().push(n + k as u32);
             // (Without memory yet: it is shown here too as soon as it has some.)
             if let Some(&(heap, tile)) = b.places.get(&g) {
                 runs.push(Run { window, earlier: 0, to: ((from % STEP) / GRANULE) as u32 + n + k as u32, heap, from: tile, tiles: 1 });
             }
         }
+        // Publish the address only once its window exists and its mappings have been asked for.
+        if let Err(why) = self.window(window).and_then(|_| self.map(b, runs)) {
+            b.second.as_mut()?.free.entry(count).or_default().push(n);
+            tracing::warn!("PC renderer: no short address for {len} bytes at {address:#x}: {why}");
+            return None;
+        }
+        let second = b.second.as_mut()?;
+        for k in 0..count {
+            second.at.entry(first + u64::from(k)).or_default().push(n + k);
+        }
         second.of.insert((first, count), n);
         self.counts.second.fetch_add(u64::from(count), Relaxed);
-        self.window(window).ok()?;
-        if !runs.is_empty() {
-            self.map(b, runs).ok()?;
-        }
         known(n);
         place(n)
     }
@@ -1999,6 +2032,8 @@ mod tests {
         let space = Space::new(&gpu.device).expect("the space");
         // The engine's own: 216 pages of 128 KiB.
         let (address, len) = (0x2ff3_0000u64, 216u64 << 17);
+        assert!(space.arena(address, 0, 0, 0).is_err());
+        assert!(space.arena(address, len, len + 1, 0).is_err());
         // (What is read back begins inside a tile.)
         let cpu = space.arena(address, len, 40 << 17, (100 << 17) + 5000).expect("the arena");
         println!("{}", space.line());

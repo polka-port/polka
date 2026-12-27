@@ -27,7 +27,7 @@ use crate::d3d::err;
 
 /// Timestamps of a list at most: what comes behind the last but one counts for the kind before. (With 64, long lists of dispatches gave their second half
 /// to one program, and the structures for rays had no line.)
-const MARKS: usize = 512;
+const MARKS: usize = 4096;
 /// Lists that have some, by their number; and while only some frames are looked at. The last place is for the list of [`super::screen`].
 const LISTS: usize = 2048;
 const FEW_LISTS: usize = 1024;
@@ -59,12 +59,50 @@ pub(crate) const RAYS: u64 = 10;
 pub(crate) const NEURAL: u64 = 7;
 pub(crate) const BETWEEN: u64 = 8;
 pub(crate) const FOR_THE_WINDOW: u64 = 9;
+pub(crate) const RR_GUIDES: u64 = 11;
+pub(crate) const RR_AFTER: u64 = 12;
+
+thread_local! {
+    /// The list of ours that is recorded on this thread, and its marks: parts of its work may be told apart ([`part`]).
+    static WITHIN: std::cell::RefCell<Option<(usize, Vec<u64>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// From here on `open`'s work may be told apart by [`part`], until [`whole`].
+pub(crate) fn parts(open: &mut Open) {
+    WITHIN.with(|w| *w.borrow_mut() = Some((open.number, std::mem::take(&mut open.marks))));
+}
+
+pub(crate) fn whole(open: &mut Open) {
+    if let Some((_, marks)) = WITHIN.with(|w| w.borrow_mut().take()) {
+        open.marks = marks;
+    }
+}
+
+/// What the list of ours on this thread records from here on is work of this kind.
+pub(crate) fn part(list: &ID3D12GraphicsCommandList7, kind: u64, name: &str) {
+    let Some(clock) = running() else { return };
+    WITHIN.with(|w| {
+        if let Some((number, marks)) = &mut *w.borrow_mut()
+            && *number < clock.lists - 1
+            && !marks.is_empty()
+        {
+            clock.marks(list, *number, marks, kind, || name.into());
+        }
+    });
+}
+/// The words of `D3D12_QUERY_DATA_PIPELINE_STATISTICS1`.
+const COUNTS: usize = 14;
 
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
     answers: ID3D12Resource,
     /// The answers, for the processor.
     seen: usize,
+    /// What the card counts of a list's draws (one count a list), the answers, and the lists that have one on its way.
+    counts: ID3D12QueryHeap,
+    counted: ID3D12Resource,
+    counted_seen: usize,
+    counting: Mutex<std::collections::HashSet<usize>>,
     /// Ticks of a millisecond.
     rate: f64,
     lists: usize,
@@ -149,6 +187,10 @@ struct Sums {
     drawn: HashMap<u64, Drawn>,
     /// Lists beyond [`Clock::lists`].
     without: u64,
+    /// What the card counted of the draws (`D3D12_QUERY_DATA_PIPELINE_STATISTICS1`, word by word).
+    counts: [u64; COUNTS],
+    /// The same by the kind of the first draw of the list that was counted (its targets): what each pass makes.
+    passes: HashMap<u64, [u64; COUNTS]>,
     /// Of the frame that is looked at: where each list begins and ends, by queue.
     spans: [Vec<(u64, u64)>; 2],
     /// Of several of those: ticks the queues worked, and from the first list's beginning to the last one's end.
@@ -183,6 +225,7 @@ impl Clock {
         let lists = if some { FEW_LISTS } else { LISTS };
         let count = (MARKS * lists) as u32;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let heap_of_answers = heap;
         let desc = super::space::buffer_desc(u64::from(count) * 8, D3D12_RESOURCE_FLAG_NONE);
         // SAFETY: plain creations; the descriptions live for the calls. The buffer stays mapped as long as it lives.
         unsafe {
@@ -198,7 +241,18 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, rate, lists, some, sums: Mutex::default(), names: Mutex::default(), screen: Mutex::default() })
+            let mut counts: Option<ID3D12QueryHeap> = None;
+            let of = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: lists as u32, NodeMask: 0 };
+            device.CreateQueryHeap(&of, &mut counts).map_err(err("counts of draws"))?;
+            let mut counted: Option<ID3D12Resource> = None;
+            let desc = super::space::buffer_desc(lists as u64 * COUNTS as u64 * 8, D3D12_RESOURCE_FLAG_NONE);
+            device
+                .CreateCommittedResource(&heap_of_answers, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut counted)
+                .map_err(err("room for counts of draws"))?;
+            let (counts, counted) = (counts.ok_or("no counts")?, counted.ok_or("no room for counts")?);
+            let mut counted_seen = std::ptr::null_mut();
+            counted.Map(0, None, Some(&mut counted_seen)).map_err(err("counts for the processor"))?;
+            Ok(Clock { counts, counted, counted_seen: counted_seen as usize, counting: Mutex::default(), heap, answers, seen: seen as usize, rate, lists, some, sums: Mutex::default(), names: Mutex::default(), screen: Mutex::default() })
         }
     }
 
@@ -219,8 +273,25 @@ impl Clock {
         lock(&self.names).entry(kind).or_insert_with(name);
     }
 
-    /// The list is closed next.
+    /// The list draws: from here to its end the card counts what the draws make (once a list).
+    pub(crate) fn counts(&self, open: &mut Open) {
+        if open.counted || open.number >= self.lists || open.marks.is_empty() {
+            return;
+        }
+        open.counted = true;
+        // SAFETY: a list that is open and draws; a place of its own in the heap.
+        unsafe { open.list.BeginQuery(&self.counts, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, open.number as u32) };
+    }
+
     pub(crate) fn close(&self, open: &mut Open) {
+        if open.counted {
+            // SAFETY: as above; the answers have a place for each list.
+            unsafe {
+                open.list.EndQuery(&self.counts, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, open.number as u32);
+                open.list.ResolveQueryData(&self.counts, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, open.number as u32, 1, &self.counted, (open.number * COUNTS * 8) as u64);
+            }
+            lock(&self.counting).insert(open.number);
+        }
         self.closes(&open.list, open.number, &open.marks);
         if !open.drawn.0.is_empty() {
             let mut s = lock(&self.sums);
@@ -249,6 +320,20 @@ impl Clock {
         if number >= self.lists || marks.is_empty() {
             s.without += 1;
             return;
+        }
+        if lock(&self.counting).remove(&number) {
+            // SAFETY: the counts of this list, written like its timestamps.
+            let c = unsafe { std::slice::from_raw_parts((self.counted_seen as *const u64).add(number * COUNTS), COUNTS) };
+            for (sum, c) in s.counts.iter_mut().zip(c) {
+                *sum += c;
+            }
+            // (a draw's kind has the top bit, `Recorder::mark_draw`)
+            if let Some(&first) = marks.iter().find(|&&k| k >> 63 == 1) {
+                let pass = s.passes.entry(first).or_insert([0; COUNTS]);
+                for (sum, c) in pass.iter_mut().zip(c) {
+                    *sum += c;
+                }
+            }
         }
         // SAFETY: the answers of this list, which the card has written: its list is through, and is not used again before this call is.
         let at = unsafe { std::slice::from_raw_parts((self.seen as *const u64).add(number * MARKS), marks.len() + 1) };
@@ -341,6 +426,25 @@ impl Clock {
         let [[graphics, all], [compute, _]] = s.worked;
         super::reflex::card_worked(ms(graphics), ms(all));
         let frames = s.frames.max(1) as f64;
+        let per = |n: usize| s.counts[n] as f64 / frames;
+        tracing::info!(
+            "PC renderer: a frame's draws by the card's count: {:.0} triangles from mesh programs ({:.0} groups run) and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run ({:.2} for each triangle that came out)",
+            per(13), per(12), per(1), per(5), per(6), per(7), per(7) / per(6).max(1.0)
+        );
+        let mut passes: Vec<(&u64, &[u64; COUNTS])> = s.passes.iter().collect();
+        passes.sort_by_key(|(_, c)| std::cmp::Reverse(c[7]));
+        for (kind, c) in passes.into_iter().take(24) {
+            let per = |n: usize| c[n] as f64 / frames;
+            tracing::info!(
+                "PC renderer: of those, lists that begin with {}: {:.0} triangles from mesh programs and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run",
+                names.get(kind).map_or("draws without a name", |n| n.as_str()),
+                per(13),
+                per(1),
+                per(5),
+                per(6),
+                per(7)
+            );
+        }
         let mut every = Drawn::default();
         s.drawn.values().for_each(|d| every.join(Drawn { pixels: d.pixels.clone(), ..*d }));
         let mut text = format!(
@@ -378,6 +482,25 @@ impl Clock {
         let frames = s.frames.max(1) as f64;
         let ms = |ticks: u64| ticks as f64 / self.rate / frames;
         let mut text = format!("the card's time per frame over {} frames ({} lists had no clock):", s.frames, s.without);
+        let per = |n: usize| s.counts[n] as f64 / frames;
+        tracing::info!(
+            "PC renderer: a frame's draws by the card's count: {:.0} triangles from mesh programs ({:.0} groups run) and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run ({:.2} for each triangle that came out)",
+            per(13), per(12), per(1), per(5), per(6), per(7), per(7) / per(6).max(1.0)
+        );
+        let mut passes: Vec<(&u64, &[u64; COUNTS])> = s.passes.iter().collect();
+        passes.sort_by_key(|(_, c)| std::cmp::Reverse(c[7]));
+        for (kind, c) in passes.into_iter().take(24) {
+            let per = |n: usize| c[n] as f64 / frames;
+            tracing::info!(
+                "PC renderer: of those, lists that begin with {}: {:.0} triangles from mesh programs and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run",
+                names.get(kind).map_or("draws without a name", |n| n.as_str()),
+                per(13),
+                per(1),
+                per(5),
+                per(6),
+                per(7)
+            );
+        }
         for (n, q) in s.queues.iter().enumerate() {
             let mut kinds: Vec<(u64, u64, u64)> = s.kinds.iter().filter(|((of, _), _)| *of == n).map(|((_, k), (t, c))| (*t, *c, *k)).collect();
             kinds.sort_by_key(|k| std::cmp::Reverse(k.0));
@@ -599,7 +722,7 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default() };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default(), counted: false, tail: false };
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };

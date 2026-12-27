@@ -51,6 +51,7 @@
 // plain visibility (byte / 255), so a shadowed pixel of class 3 came out lit, in 8x8 blocks. The other six
 // replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
 #include "view_heap_layout.hlsli"
+#include "steady.hlsli"
 
 static uint _141;
 static bool _35296;
@@ -7812,6 +7813,10 @@ void comp_main()
                             uint _31605 = 1077936128u | _31596;
                             uint _31612 = _31593 ? asuint(((_31605 & 2147483647u) == 0u) ? asfloat(_31605) : min(3.0f, asfloat(_31596))) : (_31586 ? 1065353216u : _31254);
                             precise float _31614 = 1.0f / asfloat(_31612);
+#if STEADY
+                            if (_31593)
+                                _31614 = steady_part(_31303, _31598, _31599, _30966, _31612);
+#endif
                             _31622 = _31593 ? 0u : _31285;
                             _31623 = _31583;
                             _31624 = _31612;
@@ -8139,6 +8144,10 @@ void comp_main()
                             uint _32472 = 1077936128u | _32463;
                             uint _32478 = _32460 ? asuint(((_32472 & 2147483647u) == 0u) ? asfloat(_32472) : min(3.0f, asfloat(_32463))) : (_32453 ? 1065353216u : _32121);
                             precise float _32480 = 1.0f / asfloat(_32478);
+#if STEADY
+                            if (_32460)
+                                _32480 = steady_part(_32182, _32465, _32466, _30966, _32478);
+#endif
                             _32488 = asuint(_32427);
                             _32489 = _32460 ? asuint(mad(asfloat(_32460 ? asuint(_32480) : _32454), asfloat(_32460 ? asuint(_32466) : asuint(_32441)), _32465)) : _32454;
                             _32490 = _32460 ? 0u : _32149;

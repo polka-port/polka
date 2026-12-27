@@ -91,6 +91,10 @@ impl Module {
         if passes & FENCES != 0 {
             self.drop_idle_uav_fences();
         }
+        // (after the fences: more barriers ask for none)
+        if passes & BARRIERS != 0 && crate::emit::once_exchanges() {
+            self.drop_second_meetings();
+        }
     }
 
     /// Takes off each `UMin(x, k)` whose `x` is at most `k` anyway ([`Module::upper_bound`]):
@@ -1014,6 +1018,85 @@ impl Module {
                 body
             };
         }
+    }
+
+    /// [`BARRIERS`]: a group barrier without a UAV fence (mode 9) is left out where an earlier
+    /// barrier stands in its block with no write to memory between them (so every thread is
+    /// between the two with nothing written since they met), and on every way on from it
+    /// another barrier comes before any write to memory. It was there so that what the
+    /// threads read between the two is not written anew while one still reads; the next write
+    /// has its own barrier before it, which no thread passes until all have come to it, and
+    /// they come to it past their reads. This is the second meeting of an exchange between the
+    /// two host waves of a console wave (`lower::Lower::exchange_halves`) where the next thing
+    /// written is another exchange's or an access the halves meet for.
+    ///
+    /// Every store, atomic and compare-exchange counts as a write to group memory. The first
+    /// barrier of a block always stays, so a way round a loop ends at a barrier that stays;
+    /// one left out that another relied on has, by its own check, no write up to the next.
+    fn drop_second_meetings(&mut self) {
+        let n = self.blocks.len();
+        let writes = |m: &Self, i: u32| matches!(m.insts[i as usize].op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..));
+        // Per block, from its start: a barrier comes first (true), a write (false), or neither.
+        let first: Vec<Option<bool>> = (0..n)
+            .map(|b| {
+                self.blocks[b].body.iter().find_map(|&i| {
+                    if self.barrier_mode(i).is_some() {
+                        Some(true)
+                    } else if writes(self, i) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        for b in 0..n {
+            let body = &self.blocks[b].body;
+            let mut keep = vec![true; body.len()];
+            // a barrier stands before in this block, and nothing was written since
+            let mut met = false;
+            for (pos, &i) in body.iter().enumerate() {
+                if let Some(mode) = self.barrier_mode(i) {
+                    if met && mode == 9 && self.meets_before_writing(b, pos, &first) {
+                        keep[pos] = false;
+                    } else {
+                        met = mode & 1 != 0;
+                    }
+                } else if writes(self, i) {
+                    met = false;
+                }
+            }
+            if keep.iter().any(|k| !k) {
+                let body = std::mem::take(&mut self.blocks[b].body);
+                self.blocks[b].body = body.into_iter().zip(keep).filter_map(|(i, k)| k.then_some(i)).collect();
+            }
+        }
+    }
+
+    /// Whether on every way on from the instruction at `pos` of block `b` a barrier comes
+    /// before any write to memory (or the program ends). `first`: per block, what comes first.
+    fn meets_before_writing(&self, b: usize, pos: usize, first: &[Option<bool>]) -> bool {
+        for &i in &self.blocks[b].body[pos + 1..] {
+            if self.barrier_mode(i).is_some() {
+                return true;
+            }
+            if matches!(self.insts[i as usize].op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+                return false;
+            }
+        }
+        let mut seen = vec![false; self.blocks.len()];
+        let mut todo: Vec<usize> = successors(self.blocks[b].term).iter().copied().collect();
+        while let Some(t) = todo.pop() {
+            if std::mem::replace(&mut seen[t], true) {
+                continue;
+            }
+            match first[t] {
+                Some(true) => {}
+                Some(false) => return false,
+                None => todo.extend(successors(self.blocks[t].term).iter().copied()),
+            }
+        }
+        true
     }
 
     // ---- UAV fences ([`FENCES`]) ----

@@ -99,6 +99,19 @@ enum Api {
     Streamline,
 }
 
+/// The driver's sleep weighs the waits between the submissions of one frame as well as those between frames (`bUseMinQueueTime`): the
+/// title hands a frame over in about ten submissions, and without this the card can run dry while the frame is still recorded.
+/// From larp-more-better 0.9.0 (GPL-3.0). `POLKA_REFLEX_MIN_QUEUE=1` asks for it.
+fn least_queue_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = std::env::var("POLKA_REFLEX_MIN_QUEUE").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        tracing::info!("Reflex: the least queue time is {} (POLKA_REFLEX_MIN_QUEUE)", if on { "asked for" } else { "not asked for" });
+        on
+    })
+}
+static LEAST_QUEUE_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl Api {
     /// An error says why it is refused.
     fn mode(&self, on: bool, boost: bool) -> Result<(), String> {
@@ -111,11 +124,21 @@ impl Api {
                     boost: boost.into(),
                     least_us: if on { limit_us() } else { 0 },
                     markers: 1,
-                    least_queue_time: 0,
+                    least_queue_time: u8::from(on && least_queue_asked() && LEAST_QUEUE_TAKEN.load(Relaxed)),
                     rest: [0; 30],
                 };
                 // SAFETY: the renderer's device, and a structure of the version it names.
-                let answer = unsafe { (calls.set_sleep_mode)(calls.device as *mut c_void, &mut mode) };
+                let mut answer = unsafe { (calls.set_sleep_mode)(calls.device as *mut c_void, &mut mode) };
+                if answer != 0 && mode.least_queue_time != 0 {
+                    // (A driver that does not know the field refuses the whole mode: it is given again without.)
+                    mode.least_queue_time = 0;
+                    // SAFETY: as above.
+                    answer = unsafe { (calls.set_sleep_mode)(calls.device as *mut c_void, &mut mode) };
+                    if answer == 0 {
+                        LEAST_QUEUE_TAKEN.store(false, Relaxed);
+                        tracing::info!("Reflex: the driver does not take the least queue time; the mode is given without it");
+                    }
+                }
                 if answer == 0 { Ok(()) } else { Err(answer.to_string()) }
             }
         }
@@ -246,6 +269,8 @@ fn give(wanted: u8) {
             let boost = wanted == BOOST;
             let through = if matches!(api, Api::Streamline) { ", through Streamline" } else { "" };
             let answer = api.mode(on, boost);
+            // (That is the driver's wait: the next tick hands it over again if it is to be ours.)
+            HANDED_OVER.store(false, Relaxed);
             match &answer {
                 Err(why) => tracing::warn!("Reflex: the low latency mode is refused{through}: {why}"),
                 Ok(()) => tracing::info!("Reflex: low latency mode {}{through}", if boost { "on, with boost" } else if on { "on" } else { "off" }),
@@ -372,28 +397,37 @@ static GENERATES: AtomicBool = AtomicBool::new(false);
 /// The driver takes each present of a generated picture for a frame, and its wait before a tick is then nothing or most of a frame. (As Darner has it.)
 static OWN_WAIT: Switch = Switch::new("POLKA_OWN_WAIT", "while pictures are generated a tick waits by our own reckoning, not the driver's (Reflex)");
 
+/// The same without generated pictures: with the driver's wait the card stood for a sixth of each frame there too (RTX 5070 Ti, 12-26).
+static OWN_WAIT_ALWAYS: Switch = Switch::new("POLKA_OWN_WAIT_ALWAYS", "a tick waits by our own reckoning without generated pictures too (Reflex)");
+
+/// The driver was told that the wait is ours ([`hand_over`]).
+static HANDED_OVER: AtomicBool = AtomicBool::new(false);
+
 /// Whether we make pictures between the engine's from here on.
 pub(super) fn generates(ours: bool) {
-    if GENERATES.swap(ours, Relaxed) != ours {
-        super::lead::anew();
-        if ACTIVE.load(Relaxed)
-            && OWN_WAIT.on()
-            && let Some(Ok(api @ Api::Driver(_))) = API.get()
-        {
-            // (Its own way to wait would only come on top of ours. Boost and the markers stay.)
-            let answer = api.mode(!ours, GIVEN.load(Relaxed) == BOOST);
-            tracing::info!(
-                "Reflex: {} ({})",
-                if ours { "pictures are generated, and the wait before a tick is ours from here on" } else { "no pictures are generated, and the wait before a tick is the driver's again" },
-                answer.map_or_else(|why| format!("refused: {why}"), |()| "done".to_owned())
-            );
-        }
+    GENERATES.store(ours, Relaxed);
+}
+
+/// Whose wait it is has changed: the driver's own would only come on top of ours. (Boost and the markers stay.)
+fn hand_over(api: &Api, ours: bool) {
+    if HANDED_OVER.swap(ours, Relaxed) == ours {
+        return;
+    }
+    super::lead::anew();
+    let answer = api.mode(!ours, GIVEN.load(Relaxed) == BOOST);
+    // (On trial it changes every three seconds.)
+    if answer.is_err() || !super::switched::on_trial() {
+        tracing::info!(
+            "Reflex: the wait before a tick is {} from here on ({})",
+            if ours { "ours" } else { "the driver's" },
+            answer.map_or_else(|why| format!("refused: {why}"), |()| "done".to_owned())
+        );
     }
 }
 
 /// Whether ticks wait by our own reckoning ([`super::lead`]).
 pub(super) fn ours() -> bool {
-    ACTIVE.load(Relaxed) && GENERATES.load(Relaxed) && OWN_WAIT.on() && matches!(API.get(), Some(Ok(Api::Driver(_))))
+    ACTIVE.load(Relaxed) && (GENERATES.load(Relaxed) || OWN_WAIT_ALWAYS.on()) && OWN_WAIT.on() && matches!(API.get(), Some(Ok(Api::Driver(_))))
 }
 
 /// Lately, in microseconds: how long the driver's wait before a tick was, and how long it was from one tick to the next. (Each a mean that follows
@@ -477,8 +511,12 @@ pub(super) fn card_worked(worked_ms: f64, all_ms: f64) {
 fn tick_begins() {
     let Some(api) = api() else { return };
     let frame = number();
+    let ours = ours();
+    if matches!(api, Api::Driver(_)) {
+        hand_over(api, ours);
+    }
     // (Streamline paces its pictures by it.)
-    if ours() {
+    if ours {
         let began = Instant::now();
         super::lead::waits(frame);
         let slept = began.elapsed().as_micros() as u64;

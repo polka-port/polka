@@ -52,6 +52,9 @@ pub(super) unsafe fn note(base: usize, what: &'static str, ctx: usize, address: 
 /// Something our submission does with the queue `which`. (Costs nothing when nobody asked for it.)
 #[inline]
 pub(super) fn went(what: &'static str, which: usize, address: u64, value: u64) {
+    if scheduling() {
+        tracing::info!("schedule queue={which} event={what} id={address} value={value}");
+    }
     if on() {
         keep(Event { at: Instant::now(), frame: 0, what, ctx: which, address, value, there: None });
     }
@@ -93,4 +96,32 @@ pub(super) unsafe fn text(base: usize) -> String {
         text.push_str(&format!("{at} f{} {:x} {} {:#x} {:#x} there {there}\n", e.frame, e.ctx, e.what, e.address, e.value));
     }
     text
+}
+
+/// A bounded CPU trace. Never submits work or changes an engine wait.
+pub(super) fn scheduling() -> bool {
+    scheduling_after_rr(false)
+}
+
+pub(super) fn scheduling_after_rr(arm: bool) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LEFT: AtomicUsize = AtomicUsize::new(6000);
+    if !*ON.get_or_init(|| std::env::var("POLKA_SCHEDULE_TRACE").is_ok_and(|v| v.trim() == "1")) {
+        return false;
+    }
+    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if arm {
+        ARMED.store(true, Relaxed);
+    } else if !ARMED.load(Relaxed) {
+        return false;
+    }
+    match LEFT.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1)) {
+        Ok(1) => {
+            tracing::info!("schedule trace limit reached");
+            false
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }

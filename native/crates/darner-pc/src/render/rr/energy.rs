@@ -21,8 +21,11 @@ const SCALES: u32 = 22;
 const FRAME: u32 = 129;
 /// In the frame's constants: the engine's two `s`, and how many neighbours it takes.
 const PRESSED: [u64; 3] = [0x190, 0x90, 0x74];
-/// The dispatch that begins the rays, and where it writes whose they are.
-const BEGUN: u64 = TRACED[1];
+/// Both opaque prepasses bind their ray ownership texture at u1.17.
+/// Never substitute the alpha/glass prepass.
+fn opaque_prepass(hash: Option<u64>) -> bool {
+    hash.is_some_and(|id| TRACED.contains(&id))
+}
 const WHOSE: u32 = 17;
 /// Red, green, blue, alpha in their places.
 const PLAIN: u32 = 0x1688;
@@ -71,15 +74,17 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::tell_of_rays`].
     pub(super) unsafe fn rays_begin(&mut self, pipe: Pipe) {
-        if self.hashes()[0] != Some(BEGUN) {
+        if !opaque_prepass(self.hashes()[0]) {
             return;
         }
         // SAFETY: the caller's.
-        if let Some(Says::Unordered { resource, .. }) = unsafe { self.says(pipe, 1, WHOSE) }
-            && let Some(tex) = self.shared().textures.get(resource.object)
-        {
-            *held(&RAYS) = Some((self.shared().space.frames(), Arc::downgrade(&tex)));
-        }
+        let tex = match unsafe { self.says(pipe, 1, WHOSE) } {
+            Some(Says::Unordered { resource, .. }) => self.shared().textures.get(resource.object),
+            _ => None,
+        };
+        // A missing binding must not reuse the previous prepass's texture.
+        let frame = self.shared().space.frames();
+        *held(&RAYS) = tex.map(|t| (frame, Arc::downgrade(&t)));
     }
 
     /// Behind a dispatch: was it the engine's resolve, what it wrote is made as bright as the engine makes it.
@@ -159,5 +164,18 @@ impl Recorder {
             });
             done
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_prepass_accepts_screen_and_traced_but_not_glass() {
+        assert!(opaque_prepass(Some(0x7168_dd78_1ca7_efb9)));
+        assert!(opaque_prepass(Some(0xfd83_93c7_f4e0_e3da)));
+        assert!(!opaque_prepass(Some(0xd2b1_69b8_2f67_ec5b)));
+        assert!(!opaque_prepass(None));
     }
 }

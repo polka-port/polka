@@ -27,6 +27,7 @@
 // plain visibility (byte / 255), so a shadowed pixel of class 3 came out lit, in 8x8 blocks. The other six
 // replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
 #include "view_heap_layout.hlsli"
+#include "steady.hlsli"
 
 static uint _4225;
 static bool _20866;
@@ -4607,6 +4608,10 @@ void comp_main()
                     uint _16340 = 1077936128u | _16332;
                     uint _16347 = _16329 ? asuint(((_16340 & 2147483647u) == 0u) ? asfloat(_16340) : min(3.0f, asfloat(_16332))) : (_16325 ? 1065353216u : _16098);
                     precise float _16349 = 1.0f / asfloat(_16347);
+#if STEADY
+                    if (_16329)
+                        _16349 = steady_part(_16142, _16334, _16335, _15821, _16347);
+#endif
                     uint _16355 = asuint(mad(asfloat(_16329 ? asuint(_16349) : _16119), asfloat(_16329 ? asuint(_16335) : _16318), _16334));
                     _16359 = _16329 ? 0u : _16119;
                     _16360 = _16329 ? _16355 : _16096;
@@ -4909,6 +4914,10 @@ void comp_main()
                     uint _17093 = 1077936128u | _17085;
                     uint _17099 = _17082 ? asuint(((_17093 & 2147483647u) == 0u) ? asfloat(_17093) : min(3.0f, asfloat(_17085))) : (_17078 ? 1065353216u : _16853);
                     precise float _17101 = 1.0f / asfloat(_17099);
+#if STEADY
+                    if (_17082)
+                        _17101 = steady_part(_16908, _17087, _17088, _15821, _17099);
+#endif
                     _17110 = _17082 ? 0u : _16878;
                     _17111 = _17082 ? asuint(mad(asfloat(_17082 ? asuint(_17101) : _17071), asfloat(_17082 ? asuint(_17088) : _16878), _17087)) : (_17078 ? _15394 : _16852);
                     _17112 = _17099;
@@ -5192,6 +5201,10 @@ void comp_main()
                     uint _17829 = 1077936128u | _17821;
                     uint _17835 = _17818 ? asuint(((_17829 & 2147483647u) == 0u) ? asfloat(_17829) : min(3.0f, asfloat(_17821))) : (_17814 ? 1065353216u : _17588);
                     precise float _17837 = 1.0f / asfloat(_17835);
+#if STEADY
+                    if (_17818)
+                        _17837 = steady_part(_17643, _17823, _17824, _15821, _17835);
+#endif
                     _17846 = _17818 ? asuint(mad(asfloat(_17818 ? asuint(_17837) : _17807), asfloat(_17818 ? asuint(_17824) : _17614), _17823)) : (_17814 ? _15394 : _17589);
                     _17847 = _17818 ? 0u : _17614;
                     _17848 = _17835;
@@ -5477,6 +5490,10 @@ void comp_main()
                     uint _18562 = 1077936128u | _18554;
                     uint _18568 = _18551 ? asuint(((_18562 & 2147483647u) == 0u) ? asfloat(_18562) : min(3.0f, asfloat(_18554))) : (_18547 ? 1065353216u : _18320);
                     precise float _18570 = 1.0f / asfloat(_18568);
+#if STEADY
+                    if (_18551)
+                        _18570 = steady_part(_18374, _18556, _18557, _15821, _18568);
+#endif
                     _18579 = _18551 ? 0u : _18327;
                     _18580 = asuint(_18534);
                     _18581 = _18568;

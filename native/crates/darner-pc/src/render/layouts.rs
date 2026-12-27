@@ -28,6 +28,29 @@ use super::fast::Map;
 use super::switched::Switch;
 use super::textures::Tex;
 
+/// Waits of everything for everything that went into lists, by who asked for them (a measurement).
+static FULL: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, u32), u64>>> = std::sync::Mutex::new(None);
+
+/// A measurement, never for play (`POLKA_PROBE_NO_FULL_WAITS=2`): the waits of everything at a list's beginning and end that change no texture
+/// are left out. (Lists of one queue run one after the other as it is.)
+fn no_edge_waits() -> bool {
+    static NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NONE.get_or_init(|| std::env::var("POLKA_PROBE_NO_FULL_WAITS").is_ok_and(|v| v.trim() == "2"))
+}
+
+fn full_from(by: (&'static str, u32)) {
+    let mut all = FULL.lock().unwrap_or_else(|e| e.into_inner());
+    *all.get_or_insert_with(Default::default).entry(by).or_default() += 1;
+}
+
+/// Those so far, the most first.
+pub(crate) fn full_waits() -> String {
+    let all = FULL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<_> = all.iter().flatten().map(|(&(file, line), &n)| (n, file.rsplit(['/', '\\']).next().unwrap_or(file), line)).collect();
+    all.sort_by_key(|a| std::cmp::Reverse(a.0));
+    all.iter().take(12).map(|(n, file, line)| format!("{n} {file}:{line}")).collect::<Vec<_>>().join(", ")
+}
+
 static EXACT: Switch = Switch::new("POLKA_EXACT_WAITS", "the engine's own waits on the card, no wider than it says");
 
 /// Kinds of work a barrier waits for, and those that wait for it (`D3D12_BARRIER_SYNC` bits).
@@ -365,6 +388,12 @@ fn put(list: &ID3D12GraphicsCommandList7, wait: Scope, textures: &[D3D12_TEXTURE
     if wait.nothing() && textures.is_empty() {
         return false;
     }
+    // A measurement, never for play (`POLKA_PROBE_NO_FULL_WAITS=1`): waits of everything for everything that change no texture are left out, so
+    // a run shows what they cost. The picture may be wrong with it.
+    static NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if textures.is_empty() && wait == Scope::EVERYTHING && *NONE.get_or_init(|| std::env::var("POLKA_PROBE_NO_FULL_WAITS").is_ok_and(|v| v.trim() == "1")) {
+        return false;
+    }
     let [did, does] = if (wait.before | wait.after) & ALL != 0 {
         [D3D12_BARRIER_ACCESS_COMMON; 2]
     } else {
@@ -447,6 +476,8 @@ pub(crate) struct Counts {
 /// See the module. One for each context.
 #[derive(Default)]
 pub(crate) struct Tracker {
+    /// Potential texture conflicts, including copies and declared writes.
+    pub(super) conflicts: Option<std::collections::BTreeSet<u32>>,
     states: Map<u32, State>,
     bound: Vec<Bound>,
     /// The bound targets are in their layouts.
@@ -456,6 +487,8 @@ pub(crate) struct Tracker {
     wait: Scope,
     /// Waits are no wider than the engine says, in the list being recorded.
     exact: bool,
+    /// Who asked last that everything wait.
+    full_by: (&'static str, u32),
     /// Room for the barriers of one call, kept between them.
     before: Vec<D3D12_TEXTURE_BARRIER>,
     after: Vec<D3D12_TEXTURE_BARRIER>,
@@ -504,6 +537,9 @@ impl Tracker {
     /// being recorded, and it is no target the part becomes, which binding it sees to). `by`: who used it before and who does from here on
     /// (sync bits; nobody before its first use in a segment).
     pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool, by: Scope) {
+        if written && let Some(ids) = &mut self.conflicts {
+            ids.insert(tex.id);
+        }
         let to = if written && tex.written() { Layout::Written } else { Layout::Home };
         let target = !now && self.exact && !written && by.before != 0;
         if to == Layout::Home && !target && !self.states.contains_key(&tex.id) {
@@ -529,8 +565,11 @@ impl Tracker {
     }
 
     /// Everything that was done before is done and seen before anything that comes.
+    #[track_caller]
     pub(crate) fn memory(&mut self) {
         self.wait = Scope::EVERYTHING;
+        let from = std::panic::Location::caller();
+        self.full_by = (from.file(), from.line());
     }
 
     /// The engine has some of what comes wait for some of what was before.
@@ -538,7 +577,11 @@ impl Tracker {
         if !self.exact {
             self.memory();
         } else if !by.nothing() {
+            let before = self.wait;
             self.wait = self.wait.with(by);
+            if self.wait == Scope::EVERYTHING && before != Scope::EVERYTHING {
+                self.full_by = ("a wait of the engine's own", 3);
+            }
         }
     }
 
@@ -563,6 +606,9 @@ impl Tracker {
             self.bound = targets.to_vec();
         }
         for b in targets {
+            if let Some(ids) = &mut self.conflicts {
+                ids.insert(b.tex.id);
+            }
             self.entry(&b.tex);
             let state = self.states.get_mut(&b.tex.id).expect("just there");
             let before = if !self.exact || state.used & ALL != 0 { ANY } else { state.used | b.layout.uses().0.0 as u32 };
@@ -589,6 +635,9 @@ impl Tracker {
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
+        if let Some(ids) = &mut self.conflicts {
+            ids.insert(tex.id);
+        }
         if self.exact {
             // (The engine need not have named this command among those that wait.)
             self.memory();
@@ -625,12 +674,17 @@ impl Tracker {
     /// A list begins: what the engine said of textures in this segment holds for it too. (`compute`: one for a compute queue, which does not know
     /// every kind of work the engine names.)
     pub(crate) fn enter(&mut self, compute: bool) {
+        self.conflicts = super::labels::scheduling().then(Default::default);
         self.exact = !compute && EXACT.on();
         self.memory();
+        self.full_by = ("a list begins", 9);
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         for state in self.states.values_mut() {
             if state.want.iter().any(|w| *w != Layout::Home) {
+                if let Some(ids) = &mut self.conflicts {
+                    ids.insert(state.tex.id);
+                }
                 self.counts.entered += 1;
                 let (whole, want) = (Range::whole(&state.tex), state.want.clone());
                 Self::turn(&mut self.pending, &mut self.wait, state, whole, [ANY; 2], |i| want[i]);
@@ -644,6 +698,7 @@ impl Tracker {
         self.bound.clear();
         self.settled = false;
         self.memory();
+        self.full_by = ("a list ends", 9);
         for state in self.states.values_mut() {
             state.used = 0;
             let whole = Range::whole(&state.tex);
@@ -676,12 +731,22 @@ impl Tracker {
     }
 
     /// Puts the barriers that wait into the list.
+    /// Whether [`Self::emit`] would put nothing into the list now.
+    pub(crate) fn quiet(&self) -> bool {
+        self.pending.changes.is_empty() && self.wait.nothing()
+    }
+
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
         if self.pending.changes.is_empty() {
             self.pending.nothing();
             if !self.wait.nothing() {
                 self.counts.full += u64::from(self.wait == Scope::EVERYTHING);
-                self.counts.emitted += u64::from(put(list, self.wait, &[]));
+                if self.wait == Scope::EVERYTHING {
+                    full_from(self.full_by);
+                }
+                if !(self.full_by.1 == 9 && no_edge_waits()) {
+                    self.counts.emitted += u64::from(put(list, self.wait, &[]));
+                }
                 self.wait = Scope::default();
             }
             return;
@@ -723,11 +788,15 @@ impl Tracker {
                 _ => Scope::default(),
             };
             self.counts.full += u64::from(wait == Scope::EVERYTHING);
+            if wait == Scope::EVERYTHING {
+                full_from(if self.full_by.1 == 0 { ("with changes of layouts", 1) } else { self.full_by });
+            }
             self.counts.emitted += u64::from(put(list, wait, &before));
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
                 self.counts.full += 1;
+                full_from(("handing texels over", 2));
                 self.counts.emitted += u64::from(put(list, Scope::EVERYTHING, &after));
             }
         }

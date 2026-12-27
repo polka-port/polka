@@ -93,7 +93,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     prepare::before_play(&device, places);
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("DARNER_PC_RENDER_SWAP").map(Into::into)));
+    let pack = Arc::new(Pack::open(&places.programs)?.with_others(Pack::swap_folder()));
     let most = std::env::var("DARNER_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let open = || {
         let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
@@ -126,7 +126,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         Err(e) => tracing::warn!("PC renderer: no clock for programs to try: {e}"),
     }
     super::screen::remembers_in(&places.pipelines);
-    let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
+    let screen = Arc::new(Screen::new(&device, lists.pictures_queue().clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };
     let met = Arc::new(Met::new(pack));

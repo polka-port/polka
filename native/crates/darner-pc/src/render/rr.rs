@@ -155,7 +155,7 @@ pub(super) unsafe fn filters_off(base: usize) {
         }
     }
     if raw {
-        tracing::info!("Ray Reconstruction: the engine's reflections: a ray for each pixel as far as its budget goes, none of screen space, nothing of earlier frames");
+        tracing::info!("Ray Reconstruction: the engine's reflections: raw resolve without earlier frames");
     }
     RAW.store(raw, Relaxed);
     BASE.store(base, Relaxed);
@@ -228,7 +228,7 @@ pub(crate) fn switch_raw() -> Option<bool> {
         return None;
     }
     let pick = crate::engine::full_rays::pick();
-    let all = build.denoiser_filters.iter().chain(build.raw_reflections).map(|p| (base + p.rva, p.expect, p.write)).chain([(base + pick.0, &pick.1[..], &pick.2[..])]);
+    let all = build.denoiser_filters.iter().chain(build.raw_reflections).map(|p| (base + p.rva, p.expect, p.write)).chain(pick.map(|(at, from, to)| (base + at, from, to)));
     // Those that are not yet as wanted. (One that was never taken is left as it is.)
     let wanted: Vec<(usize, &[u8], &[u8])> = all
         .map(|(at, stock, ours)| if raw { (at, stock, ours) } else { (at, ours, stock) })

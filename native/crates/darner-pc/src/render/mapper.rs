@@ -52,7 +52,7 @@ pub(crate) struct Mapper {
     /// There is something for the thread.
     some: Condvar,
     /// (One batch after the other, and the fence's values go up.)
-    telling: Mutex<()>,
+    telling: Mutex<Option<u64>>,
     /// The last value the queue was asked for.
     told: AtomicU64,
     calls: AtomicU64,
@@ -98,7 +98,7 @@ impl Mapper {
             fence,
             pending: Mutex::new(Pending { rows: Vec::new(), value: 1, asleep: false }),
             some: Condvar::new(),
-            telling: Mutex::new(()),
+            telling: Mutex::new(None),
             told: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
@@ -137,7 +137,11 @@ impl Mapper {
 
     /// Tells the queue of what it does not know yet.
     pub(super) fn tell(&self) -> Result<(), String> {
-        let _one = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retry = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = *retry {
+            self.signal(value)?;
+            *retry = None;
+        }
         let (asked, value) = {
             let mut p = self.pending();
             if p.rows.is_empty() {
@@ -151,10 +155,17 @@ impl Mapper {
         for (n, rows) in calls(&rows) {
             self.call(&asked[n].buffer, asked[n].heap.as_ref(), &rows);
         }
-        // SAFETY: our queue and fence.
-        let done = unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"));
+        *retry = Some(value);
+        self.signal(value)?;
+        *retry = None;
+        Ok(())
+    }
+
+    fn signal(&self, value: u64) -> Result<(), String> {
+        // SAFETY: our queue and fence. Never ask another queue to wait for a signal that failed.
+        unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"))?;
         self.told.store(value, Release);
-        done
+        Ok(())
     }
 
     fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
@@ -212,11 +223,15 @@ impl Mapper {
 
     /// Waits until everything asked for so far is done: before a buffer or a heap of it goes.
     pub(super) fn settle(&self) {
-        let _ = self.tell();
+        if let Err(why) = self.tell() {
+            tracing::error!("PC renderer: could not finish telling the card of mappings: {why}");
+        }
         let n = self.told.load(Acquire);
         if self.done() < n {
             // SAFETY: our fence; without an event the call returns when it has come so far.
-            let _ = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) };
+            if let Err(why) = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) } {
+                tracing::error!("PC renderer: could not wait for mapping {n}: {why}");
+            }
         }
     }
 

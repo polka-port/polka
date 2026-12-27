@@ -30,6 +30,7 @@
 
 pub mod bench;
 mod camera;
+mod drive;
 mod go;
 mod hold;
 mod natives;
@@ -80,6 +81,8 @@ enum Step {
     Key(u8, u32),
     /// One of the player's settings gets another value; their file does not hear of it.
     Set(String, String),
+    /// The player is driven along the route of that name, in the nearest car, and the frames of the drive are counted.
+    Drive(String),
 }
 
 /// The keys a scene can press, by name.
@@ -270,6 +273,10 @@ fn step(words: &[&str]) -> Result<Step, String> {
             [key, value @ ..] if !value.is_empty() => Ok(Step::Set((*key).into(), value.join(" "))),
             _ => Err("`set` takes KEY VALUE, as in settings.ini".into()),
         },
+        "drive" => match rest {
+            [name] if drive::route(name).is_some() => Ok(Step::Drive((*name).into())),
+            _ => Err("`drive` takes a route's name: highway".into()),
+        },
         _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key or set")),
     }
 }
@@ -329,6 +336,7 @@ enum Doing {
     /// Until the PC renderer has every pipeline it asked for, for [`STILL_MS`] together (`since_ms`), or that long.
     Ready { until_ms: u128, since_ms: Option<u128> },
     Shot { name: String, path: PathBuf, since_ms: u128 },
+    Drive(Box<drive::Drive>),
     Done,
 }
 
@@ -364,7 +372,7 @@ impl Scene {
 
     /// The scene is over, and nobody plays.
     fn may_end(&self) -> bool {
-        matches!(self.doing, Doing::Done) && (self.touched)().is_none_or(|ago| ago >= STAYS)
+        matches!(self.doing, Doing::Done) && (AT_ONCE.load(Ordering::Relaxed) || (self.touched)().is_none_or(|ago| ago >= STAYS))
     }
 
     /// One script tick. Gives how the scene ended, once, on the tick it ends.
@@ -469,6 +477,7 @@ impl Scene {
                             tracing::info!("scene: weather {name}, {}", stamp(frame));
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
+                        Step::Drive(name) => self.doing = Doing::Drive(Box::new(drive::Drive::new(name, self.ms))),
                         Step::Measure(name, ms) => self.doing = Doing::Measure { name, ms, until_ms: now + ms },
                         Step::Decide => match self.bench.as_mut().map_or(Ok(Vec::new()), bench::Bench::decide) {
                             Ok(more) => self.steps.extend(more),
@@ -523,6 +532,33 @@ impl Scene {
                     }
                     Some(Err(why)) => return Some(End::Lost(why)),
                 },
+                Doing::Drive(drive) => match drive.tick(frame, world) {
+                    None => {
+                        // Pictures on the way (POLKA_DRIVE_SHOTS=SECONDS between them), each with the frames a second of its last second.
+                        static EVERY: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+                        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        let every = *EVERY.get_or_init(|| std::env::var("POLKA_DRIVE_SHOTS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s >= 1.0).map(|s| (s * 1000.0) as u128));
+                        if let Some(every) = every {
+                            let at = (self.ms)();
+                            let last = u128::from(LAST.load(std::sync::atomic::Ordering::Relaxed));
+                            if last == 0 {
+                                LAST.store(at as u64, std::sync::atomic::Ordering::Relaxed);
+                            } else if at >= last + every {
+                                LAST.store(at as u64, std::sync::atomic::Ordering::Relaxed);
+                                let n = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                let times = latest(&crate::render::frames::last_minute(), 1000.0);
+                                let long: f32 = times.iter().sum();
+                                let path = self.shots.join(format!("drive-{n:02}.png"));
+                                tracing::info!("scene: drive shot {n} asked for {}: {:.1} frames a second in the second before, {}", path.display(), 1000.0 * times.len() as f32 / long.max(1.0), stamp(frame));
+                                self.pictures.ask(&path);
+                            }
+                        }
+                        return None;
+                    }
+                    Some(Ok(())) => self.doing = Doing::Next,
+                    Some(Err(why)) => return Some(End::Lost(why)),
+                },
                 Doing::Wait { until_ms } => {
                     if (self.ms)() < *until_ms {
                         return None;
@@ -573,6 +609,8 @@ impl Scene {
 static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
 /// `DARNER_SCENE_END=quit`: the title ends after the scene does.
 static QUIT: AtomicBool = AtomicBool::new(false);
+/// `DARNER_SCENE_END=quit-now`: and it does so at once, whether or not the mouse or a pad was touched meanwhile.
+static AT_ONCE: AtomicBool = AtomicBool::new(false);
 
 /// One tick on the title's script thread (`natives.rs`).
 fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
@@ -621,7 +659,7 @@ fn shots_folder(shots: Option<std::ffi::OsString>, log_file: Option<std::ffi::Os
 
 /// Whether the title ends with the scene: the words of `DARNER_SCENE_END`.
 fn quits(end: Option<&str>) -> bool {
-    end == Some("quit")
+    matches!(end, Some("quit" | "quit-now"))
 }
 
 /// With `DARNER_SCENE=<file>`, puts the scene's hook in the title image at
@@ -661,8 +699,9 @@ pub fn install(base: usize, info: &darner_pe::ImageInfo, fallback: &Path) {
     if let Err(why) = std::fs::create_dir_all(&shots) {
         tracing::warn!("scene: the shots folder {}: {why}", shots.display());
     }
-    let end = darner_core::switch::word("DARNER_SCENE_END", &["quit", "stay"]);
+    let end = darner_core::switch::word("DARNER_SCENE_END", &["quit", "quit-now", "stay"]);
     QUIT.store(quits(end), Ordering::Relaxed);
+    AT_ONCE.store(end == Some("quit-now"), Ordering::Relaxed);
     process_ms();
     tracing::info!(
         "scene: {} step(s) from {}, shots to {}, then {}",
