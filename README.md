@@ -55,8 +55,8 @@ What is in the release:
 ```
 Polka.exe                the launcher
 polka-core.exe           what the launcher starts: makes the pack and the game's Windows program, starts the game
-bin\darner_native.dll    the port
-bin\darner-native.exe    makes the game's Windows program from your copy
+bin\polka_native.dll     the port
+bin\polka-native.exe     makes the game's Windows program from your copy
 bin\make-pack.exe        makes the shader pack from your copy
 ```
 
@@ -76,7 +76,7 @@ npm install
 npx tauri build --no-bundle
 ```
 
-The first makes `darner_native.dll`, `darner-native.exe`, `polka-core.exe` and `make-pack.exe` in `native/target/release`; the second
+The first makes `polka_native.dll`, `polka-native.exe`, `polka-core.exe` and `make-pack.exe` in `native/target/release`; the second
 makes the launcher (`polka-launcher.exe`, which the release calls `Polka.exe`).
 
 ## Developer overrides

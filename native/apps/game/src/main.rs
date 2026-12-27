@@ -1,5 +1,5 @@
-//! `darner-native pc-program <the game's exe> <the PC program> [<the version's name>]`: makes the game's program into one Windows starts
-//! (`darner_pc::system::program`, docs/PC_SYSTEM.md). The new file belongs beside `darner_native.dll`, in which it begins, and stays on this computer: it is the player's own game.
+//! `polka-native pc-program <the game's exe> <the PC program> [<the version's name>]`: makes the game's program into one Windows starts
+//! (`darner_pc::system::program`, docs/PC_SYSTEM.md). The new file belongs beside `polka_native.dll`, in which it begins, and stays on this computer: it is the player's own game.
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -12,7 +12,7 @@ fn main() -> ExitCode {
         [what, exe, out] => (what, exe, out, String::new()),
         [what, exe, out, name] => (what, exe, out, name.to_string_lossy().into_owned()),
         _ => {
-            eprintln!("darner-native pc-program <the game's {}> <the PC program> [<the version's name>]", title::PROGRAM);
+            eprintln!("polka-native pc-program <the game's {}> <the PC program> [<the version's name>]", title::PROGRAM);
             return ExitCode::from(2);
         }
     };
