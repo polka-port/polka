@@ -3,6 +3,12 @@
 Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
 through a renderer written for it. There is no translation layer in between.
 
+![The highway at sunset, driving, with the speed panel open](docs/screenshots/highway-sunset-drive.png)
+
+![Downtown at sunset, with the speed panel open](docs/screenshots/downtown-sunset.png)
+
+Both at 2560x1440 with DLSS Quality and Ray Reconstruction, frame generation off, on an RTX 5070 Ti.
+
 Latest release: [Polka native v1.0.1](https://github.com/tomk134/polka/releases/tag/v1.0.1-native).
 
 The port's source is on the [`native`](https://github.com/tomk134/polka/tree/native) branch (paths below are from there). This branch holds the older, layer-based Polka (last release v0.7.7-polka.2), which is no longer worked on.
