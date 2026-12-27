@@ -22,7 +22,7 @@ Community: [Fluxer](https://fluxer.gg/9Ef1mNl0).
 - Settings menu (F10), speed panel (F9: off, compact, full) and notices (F11 dismisses one).
   The full speed panel also says how the picture is made (resolution, DLAA or upscaling, Ray Reconstruction, frame generation, Reflex)
   and how the card's memory stands.
-- Trees and plants drawn three times as far, so they do not pop in.
+- Trees and plants at the game's own distance, with sharper textures. `POLKA_TREE_DISTANCE=2` and `POLKA_TREE_DETAIL=10` draw them farther, for some speed.
 - Raw reflections for Ray Reconstruction: a ray for every pixel, mirrored light as bright as the engine makes it, and glass.
 - Mouse and keyboard, Xbox and PlayStation controllers.
 

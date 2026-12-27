@@ -19,7 +19,7 @@ const DEF_LOD: usize = 0x60;
 const DEF_INSTANCES: usize = 0x168;
 
 /// Without the variable: as the game has them.
-const USUAL: &str = "2";
+const USUAL: &str = "1";
 
 static BATCH_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static TREE_FIX_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);

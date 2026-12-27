@@ -2,12 +2,12 @@
 //! detailed one, leaves and all, happens where it is not seen.
 //!
 //! A tree's model has up to four levels, each with the distance it ends at, and a flat stand-in behind the last. The title picks the level
-//! by distance and fades from one to the next. Here the first level ends the variable's metres farther (20 without it; 0 leaves the trees
+//! by distance and fades from one to the next. Here the first level ends the variable's metres farther (0.1 without it; 0 leaves the trees
 //! alone) and the ones behind it in step, but never past where the last one ends: the stand-in starts where the title starts it, and the
 //! title's own fades stay. Only models the list in `keys` knows as trees are touched. Every site's bytes are compared first; a build whose
 //! bytes differ is left alone.
 //!
-//! `POLKA_TREE_FADE` (metres, 40 without it, 0 leaves it): that fade is the title's own, over a wider stretch around the middle it had, as
+//! `POLKA_TREE_FADE` (metres, 0 without it, which leaves it): that fade is the title's own, over a wider stretch around the middle it had, as
 //! PengVIn's `tree_lod/transitions.rs` has it (GPL-3.0-or-later).
 //!
 //! `POLKA_TREE_TEXTURES` (4 without it, 1 leaves it): a kind of tree's textures are asked for as if the tree stood that many times nearer, so
@@ -65,7 +65,7 @@ const FEEDBACK_LEVELS: usize = 0x68B_D180;
 const TEXTURES_USUAL: &str = "4";
 const TEXTURES_MOST: f32 = 8.0;
 /// Without `POLKA_TREE_FADE`: metres the fade is wide.
-const FADE_USUAL: &str = "30";
+const FADE_USUAL: &str = "0";
 const FADE_MOST: f32 = 150.0;
 const MARK_LEVELS: usize = 0x6_DFE0;
 const LEVEL_ENDS: usize = 0x557_9CE0;
@@ -441,12 +441,12 @@ unsafe fn place(base: usize) -> Result<(), String> {
 }
 
 /// Without the variable: metres.
-// (10: measured at one place of the city at 2560x1440, the two passes that draw the world's surfaces took 9.2 ms of the card with 200, 8.8 with 100,
+// (0.1: the title's own ends, with the sharper textures of `POLKA_TREE_TEXTURES` still on, which 0 turns off as well. Measured at one place of the city at 2560x1440, the two passes that draw the world's surfaces took 9.2 ms of the card with 200, 8.8 with 100,
 // 6.5 with 40, 5.8 with 20 and 3.9 with the title's own ends; the frames a second went 29.7, 30.7, 32.7, 33.8, 35.1. What the eye minds from afar
 // are the flat stand-ins, which `tree_distance` moves away for about one frame a second.)
-const USUAL: &str = "10";
+const USUAL: &str = "0.1";
 
-/// Places the hooks in the image at `base` (`POLKA_TREE_DETAIL`: metres, without it 20; 0 leaves the trees alone). Call before the title runs.
+/// Places the hooks in the image at `base` (`POLKA_TREE_DETAIL`: metres, without it 0.1; 0 leaves the trees alone). Call before the title runs.
 pub(super) fn install(base: usize) {
     let text = std::env::var("POLKA_TREE_DETAIL").unwrap_or_else(|_| USUAL.into());
     let asked = match text.trim().parse::<f32>() {
