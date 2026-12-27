@@ -1,0 +1,38 @@
+[package]
+name = "darner-native"
+description = "The library the game's own PC program begins in, and the tool that makes that program (docs/PC_SYSTEM.md)."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "darner_native"
+crate-type = ["cdylib"]
+# (The start of a program, called by Windows: nothing a test could call.)
+test = false
+doctest = false
+
+[[bin]]
+name = "darner-native"
+path = "src/main.rs"
+
+# The player's way in: finds the game, makes its Windows program, starts it.
+[[bin]]
+name = "Polka"
+path = "src/polka.rs"
+
+[[bin]]
+name = "polka-core"
+path = "src/polka_core.rs"
+
+[dependencies]
+blake3.workspace = true
+darner-game.workspace = true
+darner-overlay.workspace = true
+darner-pc.workspace = true
+mimalloc.workspace = true
+
+[lints]
+workspace = true

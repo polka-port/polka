@@ -43,8 +43,8 @@ pub fn initial(base: &Path) -> Config {
         .filter(|dir| !dir.as_os_str().is_empty())
         .flat_map(|dir| {
             [
-                dir.join("vodka.exe"),
-                dir.join("bin").join("vodka.exe"),
+                dir.join("polka-core.exe"),
+                dir.join("bin").join("polka-core.exe"),
                 dir.join("larp.exe"),
                 dir.join("bin").join("larp.exe"),
             ]
@@ -85,6 +85,22 @@ pub fn initial(base: &Path) -> Config {
 pub(crate) fn existing_subdir(dir: &Path, name: &str) -> Option<PathBuf> {
     let sub = dir.join(name);
     (sub.is_absolute() && sub.is_dir()).then_some(sub)
+}
+
+/// On a drive letter that is neither a network share nor a removable drive.
+pub(crate) fn fixed_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::HSTRING};
+    const DRIVE_FIXED: u32 = 3;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = HSTRING::from(format!("{}:\\", char::from(letter)));
+    // SAFETY: a terminated root path.
+    unsafe { GetDriveTypeW(&root) == DRIVE_FIXED }
 }
 
 pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {

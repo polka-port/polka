@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use reqwest::blocking::Client;
+use reqwest::{Url, blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
@@ -20,8 +20,6 @@ use crate::config::Config;
 mod history;
 mod install;
 pub use history::previous_releases;
-
-pub const REPO: &str = "tomk134/polka";
 
 /// Read the release stamp without executing the configured runtime.
 pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
@@ -39,37 +37,9 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    GitHub,
-    Mirror,
-}
-
-impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
-        }
-    }
-
-    fn api(self) -> &'static str {
-        match self {
-            Source::GitHub => "https://api.github.com/repos/tomk134/polka/releases",
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
-        }
-    }
-
-    fn page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases".to_owned(),
-        }
-    }
-}
+const RELEASE_HOST: &str = "git.gtahub.st";
+const RELEASE_API: &str = "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases";
+const RELEASE_PAGE: &str = "https://git.gtahub.st/skuza/vodka/releases";
 pub const ASSET_NAME: &str = "vodka-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -89,7 +59,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    /// Release metadata host, independent of the ZIP delivery endpoint.
     pub source: String,
 }
 
@@ -103,7 +73,7 @@ pub struct UpdateProgress {
 }
 
 #[derive(Deserialize)]
-struct GitHubRelease {
+struct ReleaseMetadata {
     tag_name: String,
     draft: bool,
     prerelease: bool,
@@ -112,11 +82,11 @@ struct GitHubRelease {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
-    assets: Vec<GitHubAsset>,
+    assets: Vec<ReleaseAsset>,
 }
 
 #[derive(Deserialize)]
-struct GitHubAsset {
+struct ReleaseAsset {
     name: String,
     browser_download_url: String,
     #[serde(default)]
@@ -223,10 +193,11 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
 }
 
 pub fn is_newer(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
-        (Some(cur), Some(lat)) => lat > cur,
-        _ => false,
-    }
+    compare_versions(current, latest) == Some(Ordering::Less)
+}
+
+pub(crate) fn compare_versions(current: &str, latest: &str) -> Option<Ordering> {
+    Some(parse_semver(current)?.cmp(&parse_semver(latest)?))
 }
 
 fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
@@ -253,26 +224,69 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
 }
 
 fn allowed_update_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    Url::parse(url).is_ok_and(|url| is_release_host(&url))
+}
+
+fn is_release_host(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str() == Some(RELEASE_HOST)
+}
+
+// Forgejo redirects each asset to a numbered attachment on lucia.st (#2490).
+// This host may serve the requested file, but cannot supply release metadata.
+fn mirror_attachment(url: &Url) -> Option<(&str, &str)> {
+    let path = url
+        .as_str()
+        .strip_prefix("https://lucia.st/git/skuza/vodka/")?;
+    let (tag, rest) = path.split_once('/')?;
+    let (id, name) = rest.split_once('/')?;
+    if let Some((base, pre)) = tag.split_once('-') {
+        history::stable(base)?;
+        let (channel, number) = pre.split_once('.')?;
+        if !matches!(channel, "beta" | "rc")
+            || number.is_empty()
+            || !number.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+    } else {
+        history::stable(tag)?;
+    }
+    (!id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && matches!(name, CHECKSUMS_NAME | ASSET_NAME))
+    .then_some((tag, name))
+}
+
+fn allowed_response_url(url: &Url) -> bool {
+    is_release_host(url) || mirror_attachment(url).is_some()
+}
+
+fn allowed_redirect(previous: &[Url], next: &Url) -> bool {
+    // GTA Hub serves metadata directly. Only the requested attachment may redirect.
+    let ([original], Some((tag, name))) = (previous, mirror_attachment(next)) else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("");
-    matches!(
-        host,
-        "api.github.com"
-            | "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "uploads.github.com"
-            | "git.gtahub.st"
-    )
+    original.as_str() == format!("{}/download/{tag}/{name}", RELEASE_PAGE)
 }
 
 fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
+        .https_only(true)
+        .referer(false)
+        .redirect(Policy::custom(|attempt| {
+            if allowed_redirect(attempt.previous(), attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("Refusing unexpected or excessive release redirect")
+            }
+        }))
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("VODKA-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("Polka-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -302,18 +316,21 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub or, when GitHub fails, from the mirror.
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
-        Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
-        }),
-    }
-}
-
-fn check_source(source: Source) -> Result<UpdateInfo> {
-    history::release(source, None)
+    // Polka's releases are taken by hand from its own page: nothing is looked up or downloaded here.
+    let version = env!("CARGO_PKG_VERSION").to_owned();
+    Ok(UpdateInfo {
+        current_version: version.clone(),
+        latest_version: version,
+        update_available: false,
+        release_name: String::new(),
+        release_url: "https://github.com/tomk134/polka/releases".into(),
+        notes: String::new(),
+        asset_url: None,
+        asset_size: None,
+        checksums_url: None,
+        source: "github.com".into(),
+    })
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -349,7 +366,7 @@ fn retry_interrupted_get_with<T, E: std::error::Error + 'static>(
         if let Some(io) = cause.downcast_ref::<std::io::Error>()
             && matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
         {
-            // Back off once, then leave any further failure to the source fallback.
+            // Back off once, then surface any further failure.
             wait(Duration::from_millis(250));
             return send();
         }
@@ -405,7 +422,7 @@ fn download_verified_zip(
     emit_progress(
         app,
         "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
+        format!("Downloading Polka v{}…", info.latest_version),
         0,
         info.asset_size,
     );
@@ -416,7 +433,10 @@ fn download_verified_zip(
         "Update download returned HTTP {}",
         response.status()
     );
-    ensure!(allowed_update_url(response.url().as_str()), "Unexpected download host");
+    ensure!(
+        allowed_response_url(response.url()),
+        "Unexpected download host"
+    );
     let total = response.content_length().or(info.asset_size);
     if let Some(len) = total {
         ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
@@ -448,7 +468,7 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading VODKA v{}…", info.latest_version),
+                format!("Downloading Polka v{}…", info.latest_version),
                 downloaded,
                 total,
             );
@@ -468,13 +488,17 @@ fn download_verified_zip(
         downloaded,
         total,
     );
+    verify_checksum(hasher, &expected_hash)?;
+    Ok(temp)
+}
+
+fn verify_checksum(hasher: Sha256, expected_hash: &str) -> Result<()> {
     let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
-        actual_hash.eq_ignore_ascii_case(&expected_hash),
+        actual_hash.eq_ignore_ascii_case(expected_hash),
         "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
     );
-
-    Ok(temp)
+    Ok(())
 }
 
 // Restrict shader-pack extraction to an explicit safe allowlist of current and
@@ -508,7 +532,7 @@ fn update_shader_name(name: &str) -> bool {
         )
 }
 
-/// Relative path allowed to be extracted from a VODKA release archive.
+/// Relative path allowed to be extracted from a Polka release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
@@ -529,7 +553,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
+            "polka-core.exe" | "larp.exe" | "polka.exe" | "LICENSE" | "README.md"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -541,7 +565,9 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         }
         ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => Some(clean),
         ("licenses", Some(file)) if iter.next().is_none() && matches!(
-            file.as_os_str().to_str()?, "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "VI-Ultrawide-CREDITS.txt"
+            file.as_os_str().to_str()?,
+            "Archivo-OFL.txt" | "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt"
+                | "NIS-LICENSE.txt" | "VI-Ultrawide-CREDITS.txt"
         ) => Some(clean),
         ("shader-replace", Some(file)) => {
             let name = file.as_os_str().to_str()?;
@@ -687,6 +713,10 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
 struct CloseGate(std::sync::Mutex<bool>);
 
 impl CloseGate {
+    fn busy(&self) -> bool {
+        matches!(self.0.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
     fn begin_close(&self) -> bool {
         match self.0.try_lock() {
             Ok(mut closing) => {
@@ -700,7 +730,7 @@ impl CloseGate {
 
     fn begin_install(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
         let closing = self.0.try_lock().map_err(|_| anyhow!("Another update is in progress"))?;
-        ensure!(!*closing, "VODKA is closing");
+        ensure!(!*closing, "Polka is closing");
         Ok(closing)
     }
 }
@@ -709,6 +739,10 @@ static CLOSE_GATE: CloseGate = CloseGate(std::sync::Mutex::new(false));
 
 pub(crate) fn begin_file_transaction() -> Result<std::sync::MutexGuard<'static, bool>> {
     CLOSE_GATE.begin_install()
+}
+
+pub fn busy() -> bool {
+    CLOSE_GATE.busy()
 }
 
 pub fn begin_close() -> bool {
@@ -733,16 +767,16 @@ impl UpdateTarget<'_> {
             } else {
                 ensure!(
                     self.selected.file_name().is_some_and(|name| {
-                        name.eq_ignore_ascii_case("vodka.exe") || name.eq_ignore_ascii_case("larp.exe")
+                        name.eq_ignore_ascii_case("polka-core.exe") || name.eq_ignore_ascii_case("larp.exe")
                     }),
-                    "Select the VODKA executable (vodka.exe)"
+                    "Select the Polka executable (polka-core.exe)"
                 );
                 crate::config::validate_path("larpExe", self.selected)?;
                 self.selected
             };
             exe.parent()
                 .filter(|dir| dir.is_absolute() && dir.is_dir())
-                .context("Could not determine VODKA install directory")?
+                .context("Could not determine Polka install directory")?
                 .to_owned()
         };
         Ok(dir.canonicalize()?)
@@ -758,7 +792,7 @@ impl UpdateTarget<'_> {
         // A junction may now resolve to a different, equally valid install.
         ensure!(
             self.root()? == original_root,
-            "Could not determine VODKA install directory"
+            "Could not determine Polka install directory"
         );
         // A different user's portable launcher can share either directory.
         // Hold both locks through replacement, restart and any rollback.
@@ -773,14 +807,14 @@ impl UpdateTarget<'_> {
     }
 }
 
-/// Resolve the selected tag again. Only the official release hosts determine what to install.
+/// Resolve the selected tag again from GTA Hub before installing.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
-    let mut info = match version {
+    let info = match version {
         Some(tag) => history::rollback(tag)?,
         None => check()?,
     };
     if version.is_none() && !info.update_available {
-        bail!("VODKA v{} is already up to date", info.current_version);
+        bail!("Polka v{} is already up to date", info.current_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
@@ -793,38 +827,17 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     let install_dir = target.root()?;
 
     let client = http_client(Duration::from_secs(300))?;
-    let download = |info: &UpdateInfo| -> Result<(install::Package, BTreeSet<PathBuf>)> {
-        let temp = download_verified_zip(app, &client, info, &install_dir)?;
-        let shaders = shader_inventory(temp.reopen()?)?;
-        let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        Ok((install::unpack(archive, version)?, shaders))
-    };
-    let (package, shaders) = match download(&info) {
-        Ok(package) => package,
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            let package = download(&mirror)
-                .with_context(|| format!("GitHub download failed ({github:#}), then mirror download failed"))?;
-            info = mirror;
-            package
-        }
-        Err(error) => return Err(error),
-    };
+    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+    let shaders = shader_inventory(temp.reopen()?)?;
+    let archive = temp.reopen().context("Reopening downloaded update archive")?;
+    let package = install::unpack(archive, version)?;
+    drop(temp);
 
     let transaction = begin_file_transaction()?;
     emit_progress(
         app,
         "installing",
-        format!("Installing VODKA v{}…", info.latest_version),
+        format!("Installing Polka v{}…", info.latest_version),
         0,
         None,
     );
@@ -834,7 +847,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         emit_progress(
             app,
             "restarting",
-            format!("Installed v{} - restarting VODKA...", info.latest_version),
+            format!("Installed v{} - restarting Polka...", info.latest_version),
             0,
             None,
         );
@@ -847,6 +860,20 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_gtahub_can_supply_release_metadata_and_assets() {
+        assert!(allowed_update_url(RELEASE_API));
+        for origin in [
+            "https://git.vodka.build", "https://download.vodka.build",
+            "https://github.com", "https://api.github.com", "https://objects.githubusercontent.com",
+            "https://git.gtahub.st:8443", "https://user@git.gtahub.st", "http://git.gtahub.st",
+        ] {
+            assert!(!allowed_update_url(origin));
+            assert!(!allowed_redirect(&[url(RELEASE_API)], &url(origin)));
+        }
+        assert!(!allowed_redirect(&[url(RELEASE_API)], &url(RELEASE_PAGE)));
+    }
+
     #[test]
     fn retry_only_broken_download_connections_once() {
         use std::io::{Error, ErrorKind};
@@ -929,7 +956,7 @@ mod tests {
     #[test]
     fn cleanup_leaves_unrelated_backups_and_runners_untouched() {
         let folder = tempfile::tempdir().unwrap();
-        let old = folder.path().join("vodka-launcher.exe.old");
+        let old = folder.path().join("polka.exe.old");
         let runner = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
         for data in [b"manual backup".as_slice(), runner.as_slice()] {
             fs::write(&old, data).unwrap();
@@ -946,6 +973,19 @@ mod tests {
         let gate = CloseGate::default();
         assert!(gate.begin_close());
         assert!(gate.begin_install().is_err());
+    }
+
+    #[test]
+    fn non_latching_busy_check_leaves_updates_available_after_cancelled_close() {
+        let gate = CloseGate::default();
+        assert!(!gate.busy());
+        // Simulates CloseRequested checking busy() before JS vetoes and flush fails:
+        // subsequent file transactions (update/save import) must still succeed.
+        let guard = gate.begin_install().unwrap();
+        assert!(gate.busy());
+        drop(guard);
+        assert!(!gate.busy());
+        assert!(gate.begin_close());
     }
 
     #[test]
@@ -973,17 +1013,28 @@ mod tests {
     }
 
     #[test]
+    fn release_allowlist_accepts_only_named_licenses_in_the_licenses_folder() {
+        for name in ["Archivo-OFL.txt", "NIS-LICENSE.txt"] {
+            assert!(allowed_release_entry(&format!("licenses/{name}")).is_some());
+            assert!(allowed_release_entry(&format!("licenses/{name}.bak")).is_none());
+            assert!(allowed_release_entry(&format!("licenses/extra/{name}")).is_none());
+            assert!(allowed_release_entry(name).is_none());
+        }
+        assert!(allowed_release_entry("licenses/unknown.txt").is_none());
+    }
+
+    #[test]
     fn release_allowlist_excludes_win32_aliases() {
         for path in [
-            "vodka.exe.",
-            "vodka-launcher.exe ",
+            "polka-core.exe.",
+            "polka.exe ",
             "scripts/get-runtimes.ps1:stream",
             "scripts./get-runtimes.ps1",
             "scripts/get-runtimes.ps1.",
             "scripts/NUL",
             "licenses/CONOUT$",
             "scripts/COM1.txt",
-            "scripts/.. /vodka.exe",
+            "scripts/.. /polka-core.exe",
             "shader-replace/0123456789abcdef.pixel.dxil ",
             "shader-replace/LPT9.dxil",
             "shader-replace/0123456789abcdef.pixel.dxil::$DATA",
@@ -999,7 +1050,7 @@ mod tests {
 
     fn update_package() -> install::Package {
         let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-        for name in ["vodka.exe", "vodka-launcher.exe"] {
+        for name in ["polka-core.exe", "polka.exe"] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(b"replacement").unwrap();
         }
@@ -1011,7 +1062,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         let current = base.join("launcher.exe");
-        let runner = base.join("vodka.exe");
+        let runner = base.join("polka-core.exe");
         let other = base.join("other");
         fs::create_dir(&other).unwrap();
         fs::write(&current, b"launcher").unwrap();
@@ -1022,14 +1073,14 @@ mod tests {
             other.clone(),
             other.join("game.exe"),
             other.join("larp.exe"),
-            "vodka.exe".into(),
+            "polka-core.exe".into(),
         ] {
             assert!(UpdateTarget { selected: &path, ..target }.root().is_err());
         }
         let root = target.root().unwrap();
         assert_eq!(root, base.canonicalize().unwrap());
         // A valid runner in a different directory cannot authorize the original destination.
-        let changed = other.join("vodka.exe");
+        let changed = other.join("polka-core.exe");
         fs::write(&changed, b"other").unwrap();
         let redirected = UpdateTarget { selected: &changed, ..target };
         assert!(redirected.apply(&root, update_package(), |_| panic!()).is_err());
@@ -1050,7 +1101,7 @@ mod tests {
         fs::create_dir(&runner).unwrap();
         assert!(target.root().is_err());
         assert_eq!(fs::read(&current).unwrap(), b"launcher");
-        assert!(!base.join("vodka-launcher.exe").exists());
+        assert!(!base.join("polka.exe").exists());
     }
 
     #[test]
@@ -1060,7 +1111,7 @@ mod tests {
         let current = base.join("launcher.exe");
         let runtime = base.join("runtime");
         fs::create_dir(&runtime).unwrap();
-        let core = runtime.join("vodka.exe");
+        let core = runtime.join("polka-core.exe");
         fs::write(&current, b"launcher").unwrap();
         fs::write(&core, b"core").unwrap();
         let target = UpdateTarget { base, current: &current, selected: &core, rollback: false };
@@ -1088,7 +1139,7 @@ mod tests {
             let current = base.join("renamed.exe");
             fs::write(&current, b"launcher").unwrap();
             if rollback {
-                fs::write(base.join("vodka.exe"), b"original").unwrap();
+                fs::write(base.join("polka-core.exe"), b"original").unwrap();
             }
             let target = UpdateTarget { base, current: &current, selected: Path::new(""), rollback };
             let root = target.root().unwrap();
@@ -1098,8 +1149,8 @@ mod tests {
                 assert_eq!(fs::read(exe).unwrap(), b"replacement");
                 Ok(())
             }).unwrap();
-            assert_eq!(fs::read(base.join("vodka.exe")).unwrap(), b"replacement");
-            assert_eq!(fs::read(base.join("vodka-launcher.exe")).unwrap(), b"replacement");
+            assert_eq!(fs::read(base.join("polka-core.exe")).unwrap(), b"replacement");
+            assert_eq!(fs::read(base.join("polka.exe")).unwrap(), b"replacement");
             assert!(!base.join("launcher-config.json").exists());
         }
     }
@@ -1112,8 +1163,8 @@ mod tests {
             let current = base.join("portable.exe");
             let config = base.join("launcher-config.json");
             let runner = base.join("separate/larp.exe");
-            let core = runner.with_file_name("vodka.exe");
-            let launcher = runner.with_file_name("vodka-launcher.exe");
+            let core = runner.with_file_name("polka-core.exe");
+            let launcher = runner.with_file_name("polka.exe");
             fs::create_dir(base.join("separate")).unwrap();
             fs::write(&runner, b"legacy").unwrap();
             fs::write(&current, b"portable").unwrap();
@@ -1238,7 +1289,7 @@ mod tests {
             (Some("new"), None),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let exe = dir.path().join("vodka.exe");
+            let exe = dir.path().join("polka-core.exe");
             let readme = dir.path().join("README.md");
             fs::write(&exe, b"installed").unwrap();
             fs::write(&readme, b"original").unwrap();
@@ -1248,11 +1299,11 @@ mod tests {
             writer.start_file("README.md", options).unwrap();
             writer.write_all(b"update").unwrap();
             if let Some(bytes) = launcher {
-                writer.start_file("vodka-launcher.exe", options).unwrap();
+                writer.start_file("polka.exe", options).unwrap();
                 writer.write_all(bytes.as_bytes()).unwrap();
             }
             if let Some(bytes) = core {
-                writer.start_file("vodka.exe", options).unwrap();
+                writer.start_file("polka-core.exe", options).unwrap();
                 writer.write_all(bytes.as_bytes()).unwrap();
             }
             assert!(apply_archive(writer.finish().unwrap(), dir.path()).is_err());
@@ -1264,14 +1315,14 @@ mod tests {
     #[test]
     fn corrupt_late_zip_member_leaves_the_installed_release_untouched() {
         let dir = tempfile::tempdir().unwrap();
-        let core = dir.path().join("vodka.exe");
+        let core = dir.path().join("polka-core.exe");
         fs::write(&core, b"installed").unwrap();
         let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         for name in [
-            "vodka.exe",
-            "vodka-launcher.exe",
+            "polka-core.exe",
+            "polka.exe",
             "scripts/get-runtimes.ps1",
         ] {
             writer.start_file(name, options).unwrap();
@@ -1348,13 +1399,13 @@ mod tests {
     fn future_sidecars_install_roll_back_and_retire_with_the_incoming_pack() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join("polka.exe");
         fs::write(&current, b"launcher").unwrap();
         let shader = "shader-replace/0123456789abcdef.compute.dxil";
         let sidecar = "shader-replace/0123456789abcdef.compute.meta";
         let apply = |include: bool, fail: bool| {
             let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-            for name in ["vodka-launcher.exe", "vodka.exe", shader]
+            for name in ["polka.exe", "polka-core.exe", shader]
                 .into_iter()
                 .chain(include.then_some(sidecar))
             {
@@ -1397,16 +1448,16 @@ mod tests {
             crate::pcsetup::SHADOW_OD,
             ".shader-pack-version",
         ];
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join("polka.exe");
         let new = "2dc364df5d3278b8.compute.dxil";
         for name in stale.into_iter().chain([new, "custom.dxil", "notes.txt"]) {
             fs::write(dir.join(name), name).unwrap();
         }
         fs::write(&current, b"original launcher").unwrap();
-        fs::write(root.join("vodka.exe"), b"original core").unwrap();
+        fs::write(root.join("polka-core.exe"), b"original core").unwrap();
         let attempt = |fail: bool| {
             let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-            for name in ["vodka-launcher.exe", "vodka.exe", &format!("shader-replace/{new}")] {
+            for name in ["polka.exe", "polka-core.exe", &format!("shader-replace/{new}")] {
                 zip.start_file(name, SimpleFileOptions::default()).unwrap();
                 zip.write_all(b"new").unwrap();
             }
@@ -1426,7 +1477,7 @@ mod tests {
         for name in stale.into_iter().chain([new]) {
             assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
         }
-        assert_eq!(fs::read(root.join("vodka.exe")).unwrap(), b"original core");
+        assert_eq!(fs::read(root.join("polka-core.exe")).unwrap(), b"original core");
         attempt(false).unwrap();
         assert!(stale.iter().all(|name| !dir.join(name).exists()));
         for name in ["custom.dxil", "notes.txt"] {
@@ -1450,8 +1501,8 @@ mod tests {
                 zip.start_file(name, SimpleFileOptions::default()).unwrap();
                 zip.write_all(name.as_bytes()).unwrap();
             };
-            add("vodka.exe");
-            add("vodka-launcher.exe");
+            add("polka-core.exe");
+            add("polka.exe");
             add(&format!("{stem}.dxil"));
             if promoted {
                 for name in &sidecars {
@@ -1466,7 +1517,7 @@ mod tests {
         for name in &sidecars {
             assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
         }
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join("polka.exe");
         fs::write(&current, b"running launcher").unwrap();
         let failed = install::apply(package(false), root, Some(&current), |_| {
             assert!(sidecars.iter().all(|name| !root.join(name).exists()));
@@ -1501,9 +1552,9 @@ mod tests {
             let f = File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = SimpleFileOptions::default();
-            zw.start_file("vodka.exe", opts).unwrap();
-            zw.write_all(b"NEW-VODKA-CORE").unwrap();
-            zw.start_file("vodka-launcher.exe", opts).unwrap();
+            zw.start_file("polka-core.exe", opts).unwrap();
+            zw.write_all(b"NEW-Polka-CORE").unwrap();
+            zw.start_file("polka.exe", opts).unwrap();
             zw.write_all(b"NEW-LAUNCHER").unwrap();
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
@@ -1520,7 +1571,7 @@ mod tests {
             apply_archive(File::open(&zip_path).unwrap(), dir.path()).unwrap();
         assert!(installed_vodka);
         assert_eq!(launcher.as_deref(), Some(b"NEW-LAUNCHER".as_slice()));
-        assert_eq!(fs::read(dir.path().join("vodka.exe")).unwrap(), b"NEW-VODKA-CORE");
+        assert_eq!(fs::read(dir.path().join("polka-core.exe")).unwrap(), b"NEW-Polka-CORE");
         assert_eq!(
             fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
             b"SHADER"
@@ -1536,30 +1587,107 @@ mod tests {
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
     }
 
+    fn url(value: &str) -> Url {
+        Url::parse(value).unwrap()
+    }
+
     #[test]
-    fn allowed_github_hosts_rejects_untrusted_urls() {
-        assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
-        ));
-        assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
-        ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
-        assert!(allowed_update_url(
-            "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
-        ));
-        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
+    fn forgejo_redirects_only_to_the_requested_release_attachment() {
+        for (tag, id, name) in [
+            ("v0.7.7", "16108", CHECKSUMS_NAME),
+            ("v0.7.7", "16105", ASSET_NAME),
+            ("v0.7.6", "14986", CHECKSUMS_NAME),
+        ] {
+            let original = url(&format!(
+                "https://git.gtahub.st/skuza/vodka/releases/download/{tag}/{name}"
+            ));
+            let attachment = url(&format!(
+                "https://lucia.st/git/skuza/vodka/{tag}/{id}/{name}"
+            ));
+            assert!(allowed_update_url(original.as_str()));
+            assert!(!allowed_update_url(attachment.as_str()));
+            assert!(allowed_redirect(&[original], &attachment));
+            assert!(allowed_response_url(&attachment));
+        }
+    }
+
+    #[test]
+    fn mirror_prerelease_redirects_require_exact_packager_tags() {
+        for tag in ["v1.2.3-beta.2", "v1.2.3-rc.10"] {
+            let original = url(&format!("{}/download/{tag}/{ASSET_NAME}", RELEASE_PAGE));
+            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
+            assert!(allowed_redirect(&[original], &next));
+        }
+        for tag in [
+            "1.2.3-beta.1", "v1.2.3-alpha.1", "v1.2.3-beta", "v1.2.3-rc.",
+            "v1.2.3-rc.1.2", "v1.2.3-beta.1+meta", "v1.2.3-rc.-1",
+        ] {
+            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
+            assert!(!allowed_response_url(&next), "{tag}");
+        }
+    }
+
+    #[test]
+    fn mirror_redirect_cannot_switch_host_release_or_file() {
+        let previous = [url(
+            "https://git.gtahub.st/skuza/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
+        )];
+        for target in [
+            "http://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
+            "https://lucia.st.evil.example/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
+            "https://lucia.st@evil.example/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
+            "https://user:pass@lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
+            "https://lucia.st:8443/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
+            "https://lucia.st/git/other/vodka/v0.7.7/16108/SHA256SUMS.txt",
+            "https://lucia.st/git/skuza/vodka/v0.7.7/bad/SHA256SUMS.txt",
+            "https://lucia.st/git/skuza/vodka/v0.7.7//SHA256SUMS.txt",
+            "https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt/extra",
+            "https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt?other",
+        ] {
+            let next = url(target);
+            assert!(!allowed_redirect(&previous, &next), "{target}");
+            assert!(!allowed_response_url(&next), "{target}");
+        }
+        for target in [
+            "https://lucia.st/git/skuza/vodka/v0.7.6/14986/SHA256SUMS.txt",
+            "https://lucia.st/git/skuza/vodka/v0.7.7/16105/vodka-win64.zip",
+            "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
+        ] {
+            assert!(!allowed_redirect(&previous, &url(target)), "{target}");
+        }
+    }
+
+    #[test]
+    fn mirror_attachment_is_terminal_and_cannot_serve_metadata_or_github() {
+        let attachment = url("https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt");
+        for original in [
+            "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest",
+            "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
+        ] {
+            assert!(!allowed_redirect(&[url(original)], &attachment));
+        }
+        let mirror =
+            url("https://git.gtahub.st/skuza/vodka/releases/download/v0.7.7/SHA256SUMS.txt");
+        assert!(!allowed_redirect(&[mirror.clone(), attachment], &mirror));
     }
 
     /// Network: `cargo test -- --ignored mirror_release_is_usable`.
     #[test]
     #[ignore]
     fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
+        let info = check().expect("mirror answers");
         assert_eq!(info.source, "git.gtahub.st");
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
         println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+
+        let client = http_client(Duration::from_secs(20)).unwrap();
+        let sums = client.get(info.checksums_url.unwrap()).send().unwrap();
+        assert!(sums.status().is_success());
+        let text = history::response_text(sums, 64 * 1024).unwrap();
+        assert!(parse_checksum(&text, ASSET_NAME).is_some());
+        let zip = client.head(info.asset_url.unwrap()).send().unwrap();
+        assert!(zip.status().is_success());
+        assert!(allowed_response_url(zip.url()));
     }
 }

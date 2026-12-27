@@ -18,6 +18,11 @@
 // - Eliminates redundant CBV/raw/texture re-loads (cbMain+32 4x->1x, cbMain+256 5x->1x,
 //   prevExp 3x->1x, cbTonemap+672 3x->1x, expLut/cbTonemap+144 2x->1x).
 // - Unifies early-clear path and lazily skips view-ray alignment math unless specular/translucent blends.
+//
+// Beside something that moves, as a car comes by, some pixels keep the light from before and their neighbours do
+// not: dark dots on the road, most of all by the tyres. There the settled light of a pixel is held to that of its
+// neighbours on the same surface. From PengVIn (GPL-3.0), "Clear the dark dots that moving cars leave in indirect
+// light" (SETTLE 3).
 
 cbuffer UserData : register(b0, space0)
 {
@@ -151,11 +156,199 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
         dot(select(pos, gB, 0.0f), w));
 }
 
+static const int SETTLE = 3;
+
+struct View
+{
+    float4 cam8;
+    float4 cam24;
+    float3 cam40;
+    float4 screen;
+};
+
+float3 position_at(View v, int2 at, float device)
+{
+    float2 uv  = ((float2)at + 0.5f) * v.screen.zw;
+    float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
+    float3 ray = float3(
+        mad(v.cam8.z,  ndc.x, mad(v.cam8.w,  ndc.y, v.cam24.x)),
+        mad(v.cam24.y, ndc.x, mad(v.cam24.z, ndc.y, v.cam24.w)),
+        mad(v.cam40.x, ndc.x, mad(v.cam40.y, ndc.y, v.cam40.z)));
+    return ray * (v.cam8.x / ((v.cam8.y + 1.0f) - device));
+}
+
+// The light of this frame on the surface around the pixel: its mean and how far it spreads; `settled` is held to the
+// history of the neighbours. The surface comes from the depth, as the shading normal follows every bump in the
+// asphalt and would turn neighbours away.
+void around(View v, int2 pixel, float3 light, float scale, float3 position, float depth, int2 before,
+            inout float3 settled, out float3 mean, out float3 spread)
+{
+    mean   = light;
+    spread = 0.0f;
+    const int2 most = int2(v.screen.xy) - 1;
+    int2 e = clamp(pixel + int2( 2, 0), int2(0, 0), most);
+    int2 w = clamp(pixel + int2(-2, 0), int2(0, 0), most);
+    int2 s = clamp(pixel + int2(0,  2), int2(0, 0), most);
+    int2 n = clamp(pixel + int2(0, -2), int2(0, 0), most);
+    float3 sideE = position_at(v, e, depthTex.Load(int3(e, 0)).x) - position;
+    float3 sideW = position_at(v, w, depthTex.Load(int3(w, 0)).x) - position;
+    float3 sideS = position_at(v, s, depthTex.Load(int3(s, 0)).x) - position;
+    float3 sideN = position_at(v, n, depthTex.Load(int3(n, 0)).x) - position;
+    float3 a = select(dot(sideE, sideE) < dot(sideW, sideW), sideE, -sideW);
+    float3 b = select(dot(sideS, sideS) < dot(sideN, sideN), sideS, -sideN);
+    float3 face = cross(a, b);
+    float len = dot(face, face);
+    if (!(len > 0.0f))
+    {
+        return;
+    }
+    face *= rsqrt(len);
+
+    float3 sum = light;
+    float3 squares = light * light;
+    float3 oldSum = settled;
+    float3 oldSquares = settled * settled;
+    float mass = 1.0f;
+    float oldMass = 1.0f;
+    // Tiles the title skips hold no light.
+    const bool skips = all(cbTile_d[157].zw != 0u);
+    [loop]
+    for (int y = -SETTLE; y <= SETTLE; ++y)
+    {
+        [loop]
+        for (int x = -SETTLE; x <= SETTLE; ++x)
+        {
+            int2 at = pixel + int2(x, y);
+            if (((x == 0) & (y == 0)) | any(at < 0) | any(at > most))
+            {
+                continue;
+            }
+            if (skips && asuint(tileMaskTex.Load(int3(at >> 4, 0)).x) != 0u)
+            {
+                continue;
+            }
+            float device = depthTex.Load(int3(at, 0)).x;
+            if (device == 0.0f)
+            {
+                continue;
+            }
+            float weight = saturate(2.0f - abs(dot(position_at(v, at, device) - position, face)) * 500.0f / depth);
+            if (weight == 0.0f)
+            {
+                continue;
+            }
+            float3 value = curDiffTex.Load(int3(at, 0)).xyz * scale;
+            sum     += value * weight;
+            squares += value * value * weight;
+            mass    += weight;
+            int2 then = before + int2(x, y);
+            if ((((x ^ y) & 1) != 0) | any(then < 0) | any(then > most))
+            {
+                continue;
+            }
+            if (skips && asuint(tileMaskTex.Load(int3(then >> 4, 0)).x) != 0u)
+            {
+                continue;
+            }
+            value = prevDiffTex.Load(int3(then, 0)).xyz;
+            oldSum     += value * weight;
+            oldSquares += value * value * weight;
+            oldMass    += weight;
+        }
+    }
+    mean   = sum / mass;
+    spread = sqrt(max(squares / mass - mean * mean, 0.0f));
+    oldSum /= oldMass;
+    float3 loose = 0.4f * sqrt(max(oldSquares / oldMass - oldSum * oldSum, 0.0f));
+    settled = clamp(settled, oldSum - loose, oldSum + loose);
+}
+
+// What moves through the world around these 32 pixels: each looks at one place, 26 by 30 pixels apart, for them all.
+// Where it is, and in w how surely it moves. What only moves on the screen, as the camera turns, does not count.
+int2 lookout(uint2 group, uint i)
+{
+    return int2(group) * int2(8, 4) + int2(4, 2) + int2((int)(i & 7u) * 26 - 91, (int)(i >> 3u) * 30 - 45);
+}
+
+float4 look_around(View v, float2 mvScale, int2 at)
+{
+    float4 found = 0.0f;
+    if (all(at >= 0) & all(at < int2(v.screen.xy)))
+    {
+        float device = depthTex.Load(int3(at, 0)).x;
+        if (device != 0.0f)
+        {
+            float2 uv = ((float2)at + 0.5f) * v.screen.zw;
+            found.xyz = position_at(v, at, device);
+            float3 before = found.x * asfloat(cbPrevVP_d[26].xyw) + found.y * asfloat(cbPrevVP_d[27].xyw)
+                          + found.z * asfloat(cbPrevVP_d[28].xyw) + asfloat(cbPrevVP_d[29].xyw);
+            float2 still = float2(0.5f, -0.5f) * before.xy / before.z + 0.5f;
+            float2 moved = mad(mvScale, mvTex.SampleLevel(s0, uv, 0.0f).xy, uv) - still;
+            found.w = smoothstep(1.2f, 3.0f, length(moved * v.screen.xy));
+        }
+    }
+    return found;
+}
+
+// How much of what is around the pixel, up to 5 m and 110 pixels away, moves: 0 to 1. Several places must, and they
+// add up, so that it comes and goes smoothly where a car shows through a railing. Far away the dots are too small.
+// The group is one wave, so its lanes read each other's places without group memory; a wave with nothing that moves
+// is done after its own look. All lanes must be here: before any of them returns.
+float stirred(View v, float2 mvScale, uint2 group, uint index, int2 pixel)
+{
+    int2 at = lookout(group, index);
+    float4 found = look_around(v, mvScale, at);
+    if (!WaveActiveAnyTrue(found.w > 0.0f))
+    {
+        return 0.0f;
+    }
+    float device = depthTex.Load(int3(pixel, 0)).x;
+    float3 position = position_at(v, pixel, device);
+    float depth = v.cam8.x / ((v.cam8.y + 1.0f) - device);
+    float sum = 0.0f;
+    [loop]
+    for (uint i = 0u; i < WaveGetLaneCount(); ++i)
+    {
+        float4 mover = WaveReadLaneAt(found, i);
+        if (mover.w > 0.0f)
+        {
+            float2 there = (float2)WaveReadLaneAt(at, i);
+            sum += mover.w * (1.0f - smoothstep(60.0f, 110.0f, length(there - (float2)pixel)))
+                           * (1.0f - smoothstep(3.0f, 5.0f, length(mover.xyz - position)));
+        }
+    }
+    return device == 0.0f ? 0.0f : (1.0f - smoothstep(25.0f, 45.0f, depth)) * smoothstep(0.5f, 2.5f, sum);
+}
+
+// JOINED_GROUPS: how many of the title's groups are in one, along y (`LARP_PAIR_GROUPS`, the build script).
+// Each is one wave of it: which it is, and the thread's place in it, then come from the pixel.
+#ifndef JOINED_GROUPS
+#define JOINED_GROUPS 1
+#endif
+
 [WaveSize(32)]
-[numthreads(8, 4, 1)]
+[numthreads(8, 4 * JOINED_GROUPS, 1)]
+#if JOINED_GROUPS == 1
+void main(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
+{
+#else
 void main(uint3 dtid : SV_DispatchThreadID)
 {
+    const uint3 gid = uint3(dtid.xy / uint2(8u, 4u), 0u);
+    const uint gidx = (dtid.y & 3u) * 8u + (dtid.x & 7u);
+#endif
     const uint2 pix = dtid.xy;
+    float movement;
+    {
+        const uint bias = srv_bias(0u);
+        View v;
+        v.cam8   = asfloat(camBuf.Load4(bias + 8u));
+        v.cam24  = asfloat(camBuf.Load4(bias + 24u));
+        v.cam40  = asfloat(camBuf.Load3(bias + 40u));
+        v.screen = asfloat(cbMain_d[1]);
+        movement = stirred(v, asfloat(camBuf.Load2(bias + 76u)), gid.xy, gidx, int2(pix));
+    }
+
     const float2 pixF = float2(pix);
     const uint t1Base = (ud[1].y >> 5u) << 2u;
 
@@ -278,8 +471,23 @@ void main(uint3 dtid : SV_DispatchThreadID)
         (abs(mad(prevUV.x, 2.0f, -1.0f)) < 1.0f) &
         (abs(mad(prevUV.y, -2.0f, 1.0f)) < 1.0f);
 
+    View view;
+    view.cam8   = cam8;
+    view.cam24  = cam24;
+    view.cam40  = cam40;
+    view.screen = screenParams;
+
+    // How far the light is held to the neighbours'. With no light from before, wholly: begin from the surface around
+    // the pixel, not from one raw sample.
+    float near = 1.0f;
+    int2 before = int2(-9999, -9999);
+    float3 prevDiffRaw = 0.0f;
+    bool hasHistory = false;
+
     if (reprojInBounds)
     {
+        near = movement;
+
         float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
         float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
         float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
@@ -372,7 +580,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gDiffR = prevDiffTex.GatherRed(s1, gatherUV);
             float4 gDiffG = prevDiffTex.GatherGreen(s1, gatherUV);
             float4 gDiffB = prevDiffTex.GatherBlue(s1, gatherUV);
-            float3 prevDiff = weighted_gather_rgb(reprojW, gDiffR, gDiffG, gDiffB) * prevExp;
+            prevDiffRaw = weighted_gather_rgb(reprojW, gDiffR, gDiffG, gDiffB);
+            before = int2(round(prevPixF));
+            hasHistory = true;
 
             float3 cbMain512 = asfloat(cbMain_d[32].xyz);
             float  useRoughDisocc = asfloat(cbMain_d[13].w); // +208 .w
@@ -419,13 +629,28 @@ void main(uint3 dtid : SV_DispatchThreadID)
             effHistCount = min((int)max(1.0f, 16.0f * conf * specHistFactor), histCount);
             int clampedHist = min(select(isMat1Or2, maxHistB, maxHistA), effHistCount);
             blendFactor = 1.0f - (1.0f / (float)clampedHist);
-
-            // Perceptually compressed HDR temporal blend for diffuse GI.
-            float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
-            float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
-            float3 blended  = lerp(curComp, prevComp, blendFactor);
-            diffOut = select(blended > 1.0f, blended * blended, blended);
         }
+    }
+
+    float3 prevDiff = prevDiffRaw * prevExp;
+    if (near > 0.0f)
+    {
+        float3 settled = prevDiffRaw;
+        float3 mean;
+        float3 spread;
+        around(view, int2(pix), curDiff, expCur.x, pos, linearZ, before, settled, mean, spread);
+        settled  = clamp(settled * prevExp, 0.5f * mean - 0.4f * spread, 2.0f * mean + 0.4f * spread);
+        prevDiff = max(lerp(prevDiff, settled, near), 0.0f);
+        curDiff  = lerp(curDiff, mean, near);
+    }
+    diffOut = curDiff;
+    if (hasHistory)
+    {
+        // Perceptually compressed HDR temporal blend for diffuse GI.
+        float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
+        float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
+        float3 blended  = lerp(curComp, prevComp, blendFactor);
+        diffOut = select(blended > 1.0f, blended * blended, blended);
     }
 
     // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.
