@@ -863,6 +863,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `POLKA_RAW_LIGHT=1` | with Ray Reconstruction the bounced light is this frame's alone, without the engine's blend with the frames before (`raw.rs`; may show as light that swims) |
 | `POLKA_RAW_HALF=1` | with Ray Reconstruction the picture at half size, for the depth of field, the haze of heat and the glow of fog, is made without the frame before (`raw.rs`) |
 | `POLKA_BESIDE=0` | neural rendering, Frame Warp and the generated pictures stay on the engine's queue instead of going beside the next frame (`beside.rs`) |
+| `POLKA_SURE_ROW=0` | the frames' data comes to lie in the card's memory by luck alone, at five starts of six (`space.rs`) |
 | `POLKA_EXACT_WAITS=0` | the card waits for everything between two pieces of work, not only for what the engine names (`layouts.rs`) |
 | `POLKA_TRY=<folder>` | programs from `<folder>/in` run beside the pack's on the engine's own work, and `<folder>/out` says how long each took and whether they write the same (`tryout.rs`; what the program writes is put back after each pass, so none that writes a buffer other work uses at the same time) |
 | `POLKA_PIPELINE_JOURNAL=0` | nobody writes down which pipelines are being compiled (`journal.rs`: one the driver ends the process at is found and left out) |
