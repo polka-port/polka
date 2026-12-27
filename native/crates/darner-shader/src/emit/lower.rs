@@ -122,6 +122,9 @@ enum Stop {
     /// and those of the first where each console wave can answer for itself
     /// ([`Lower::gone`]).
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
+    /// Branches (by block) on what each host wave of a console wave loaded for itself, with a
+    /// meeting of the two behind them: redo with one answer for both ([`steered`]).
+    Agree(HashSet<usize>),
     Fail(ShaderError),
 }
 
@@ -176,10 +179,12 @@ fn lower_with_settings(parts: &Parts, settings: LowerSettings) -> Result<Lowered
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut agree: HashSet<usize> = HashSet::new();
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
+        lower.agree = agree.clone();
         lower.ray_budget_mask = settings.ray_budget_mask;
         lower.probe_history = settings.probe_history;
         lower.rr_packed_word = settings.rr_packed_word;
@@ -224,6 +229,8 @@ fn lower_with_settings(parts: &Parts, settings: LowerSettings) -> Result<Lowered
                     });
                 }
             }
+            // (each time with more of them, and there are only so many branches)
+            Err(Stop::Agree(more)) => agree.extend(more),
             Err(Stop::Fail(e)) => return Err(e),
         }
     }
@@ -939,6 +946,9 @@ struct Lower<'a> {
     /// The branches of `ask` where each console wave of the group answers for itself
     /// ([`Self::gone`]).
     wavewise: &'a HashSet<usize>,
+    /// The branches (by block) both host waves of a console wave take by one answer
+    /// ([`steered`], [`Self::agree_at`]).
+    agree: HashSet<usize>,
     /// The first of the LDS dwords the host waves of a group answer through, one each.
     gone_slot: Option<u32>,
     /// This thread's dword of those (made in the entry block).
@@ -1507,6 +1517,60 @@ fn need(block: usize) {
             n.push(block);
         }
     });
+}
+
+/// The branches (by block) on a scalar loaded from memory with a block of `meets` behind them, where the
+/// two host waves of a console wave meet. The console loads such a scalar once for the wave. Here
+/// each half loads it for itself, and memory that is written meanwhile can give them two numbers: the
+/// title's processor fills one of two lists of lights while the card may still read the other. Then one
+/// half goes to the meeting and the other does not, and the card waits for good. What came through a
+/// vector register from memory, or is made of a lane mask, was given to both already.
+fn steered(p: &Program, st: &Structured, all: &[bool], meets: &[usize]) -> HashSet<usize> {
+    let mask = |v: &Value| st.masks.contains_key(v) || st.highs.contains_key(v) || st.scc_some.contains_key(v);
+    let mut loaded: HashSet<Value> = HashSet::new();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    loop {
+        let before = loaded.len();
+        for &b in &order {
+            let block = &p.blocks[b];
+            for phi in &block.phis {
+                if phi.args.iter().any(|a| loaded.contains(a)) {
+                    loaded.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                let name = inst.name();
+                let from = name.starts_with("s_load_") || name.starts_with("s_buffer_load_");
+                let vector_memory = matches!(
+                    inst.fields,
+                    Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Ds { .. }
+                );
+                if from || !vector_memory && inst.reads.iter().any(|r| loaded.contains(&r.1) && !mask(&r.1)) {
+                    loaded.extend(inst.writes.iter().map(|w| w.1));
+                }
+            }
+        }
+        if loaded.len() == before {
+            break;
+        }
+    }
+    let mut out = HashSet::new();
+    for (b, region) in branch_regions(st, true).unwrap_or_default() {
+        let LaneExit::Branch { when, .. } = st.exits[b] else { continue };
+        // (its own block is behind it as well where the branch goes round a loop)
+        let round = || p.blocks[b].preds.iter().any(|&q| q == b || region[q]);
+        let met = meets.iter().any(|&m| region[m]) || meets.contains(&b) && round();
+        if st.wide.contains(&b) || !all.get(b).copied().unwrap_or(false) || !met {
+            continue;
+        }
+        let atoms = st.bools.support(when);
+        if atoms.iter().all(|a| matches!(a, Atom::Uniform(_)))
+            && atoms.iter().any(|a| a.values().any(|v| loaded.contains(&v) && !mask(&v)))
+        {
+            out.insert(b);
+        }
+    }
+    out
 }
 
 /// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
@@ -2678,6 +2742,22 @@ pub fn with_rooted<R>(rooted: bool, f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    /// See [`with_agreed_branches`].
+    static AGREED_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with (`on`) one answer for both host waves of a console wave at the branches that hang on
+/// memory and have a meeting of the two behind them ([`steered`]). For the programs the caller names
+/// (the maker of the pack), so that every other program is lowered as before.
+pub fn with_agreed_branches<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = AGREED_BRANCHES.get();
+    AGREED_BRANCHES.set(on || was);
+    let r = f();
+    AGREED_BRANCHES.set(was);
+    r
+}
+
+thread_local! {
     /// See [`with_tables`]: how many words fewer than its stage's a program may take, where it is asked for.
     static TABLES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
@@ -3655,6 +3735,7 @@ impl<'a> Lower<'a> {
             ask,
             together,
             wavewise,
+            agree: HashSet::new(),
             ray_budget_mask: false,
             probe_history: false,
             probe_taps: None,
@@ -4397,6 +4478,15 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        if AGREED_BRANCHES.get()
+            && !self.local
+            && let Some((_, false, all)) = &self.exchange
+        {
+            let more = steered(self.x.p, self.x.st, all, &self.meets);
+            if !more.is_subset(&self.agree) {
+                return Err(Stop::Agree(more));
+            }
+        }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
@@ -4901,8 +4991,12 @@ impl<'a> Lower<'a> {
     /// [`Self::row_zero`] for the rows of a table's constants bound as a root constant buffer ([`super::HostShader::rooted`]), of which the
     /// driver answers with stale values too: clothes and people's materials flicker. (By shiroaki193 and subbon for Vodka, #3894. The title's
     /// own root constant buffers do not get it: no stale read of one is known.)
+    ///
+    /// In pixel programs alone ([`super::polka::known_rows_ahead`], asked for): the stale reads were only ever seen in a pixel program of a
+    /// mesh-shader pipeline, and a mesh or vertex program that knows its rows lets the driver's compiler fold what it reads.
     fn rooted_row_zero(&mut self) -> Option<V> {
-        if super::polka::UNKNOWN_ROWS.on() { self.row_zero() } else { None }
+        let here = self.x.native.stage == HwStage::Ps || !super::polka::known_rows_ahead();
+        if super::polka::UNKNOWN_ROWS.on() && here { self.row_zero() } else { None }
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -6484,6 +6578,36 @@ impl<'a> Lower<'a> {
         let per = self.s.m.i32(per);
         let skip = self.s.m.bin(e, Bin::Mul, wave, per);
         Some(self.s.m.bin(e, Bin::Add, k, skip))
+    }
+
+    /// The lower half's `bit` (the same in all lanes of a host wave), for both halves.
+    fn lower_half_says(&mut self, bit: V) -> V {
+        let (one, z) = (self.s.m.i32(1), self.s.m.i32(0));
+        let mine = self.s.m.select(self.cur, bit, one, z);
+        let (lo, _) = self.exchange_halves(self.cur, mine);
+        self.s.m.cmp(self.cur, pred::NE, lo, z)
+    }
+
+    /// One answer for both halves at the branch closing IR block `b` ([`steered`]): each SCC it tests that is made in the
+    /// block is the lower half's from here on, also for what is behind the branch. Whether that was all it tests; else the
+    /// branch's own condition is to be given.
+    fn agree_at(&mut self, b: usize, when: Bool) -> bool {
+        let mut whole = true;
+        for atom in self.x.st.bools.support(when) {
+            match atom {
+                Atom::Uniform(scc) if self.def_block.get(&scc) == Some(&b) && !self.phi_at.contains_key(&scc) => {
+                    match self.vals.get(&scc) {
+                        Some(&Val::Bit(x)) => {
+                            let said = self.lower_half_says(x);
+                            self.vals.insert(scc, Val::Bit(said));
+                        }
+                        _ => whole = false,
+                    }
+                }
+                _ => whole = false,
+            }
+        }
+        whole
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -16945,6 +17069,7 @@ impl<'a> Lower<'a> {
                 taken,
                 not_taken,
             } => {
+                let answer = self.agree.contains(&b) && !self.agree_at(b, when);
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
                     _ if self.x.st.wide.contains(&b) => {
@@ -16964,6 +17089,7 @@ impl<'a> Lower<'a> {
                         (c, taken, not_taken)
                     }
                 };
+                let cond = if answer { self.lower_half_says(cond) } else { cond };
                 // Behind a branch a stripped form left out, a wave with no lane left takes
                 // the way out of the loop (`ir::ways`), whatever the branch tests. Only in
                 // the loops of the region: one around the branch itself goes on.

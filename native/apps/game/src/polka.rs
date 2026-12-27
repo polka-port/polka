@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 pub(crate) const TITLE: &str = "game_scarlett_master.exe";
-pub(crate) const NEEDED: [&str; 5] = ["darner_native.dll", "darner-native.exe", "render.pack", "render.pipelines", r"D3D12\D3D12Core.dll"];
+pub(crate) const NEEDED: [&str; 5] = ["polka_native.dll", "polka-native.exe", "render.pack", "render.pipelines", r"D3D12\D3D12Core.dll"];
 pub(crate) const VERSION: &str = "1.0.2";
 const NO_WINDOW: u32 = 0x0800_0000;
 const BELOW_NORMAL: u32 = 0x0000_4000;
@@ -202,14 +202,14 @@ pub(crate) fn start(places: &Places, how: &Start) -> Result<(Child, PathBuf), St
     }
     let program = places.bin.join("darner.exe");
     // The game's Windows program, from the player's own copy.
-    let made = Command::new(places.bin.join("darner-native.exe"))
+    let made = Command::new(places.bin.join("polka-native.exe"))
         .arg("pc-program")
         .arg(how.game.join(TITLE))
         .arg(&program)
         .arg("Polka")
         .creation_flags(NO_WINDOW)
         .output()
-        .map_err(|e| format!("bin\\darner-native.exe could not be started: {e}"))?;
+        .map_err(|e| format!("bin\\polka-native.exe could not be started: {e}"))?;
     if !made.status.success() {
         let why = String::from_utf8_lossy(&made.stderr);
         return Err(format!("The game's Windows program was not made ({}).\n\n{}", made.status, why.trim()));

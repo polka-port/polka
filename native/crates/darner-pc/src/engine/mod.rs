@@ -14,6 +14,7 @@ pub mod crowds;
 pub mod cutscene_bars;
 mod even_step;
 mod hair;
+mod hotspots;
 pub(crate) mod full_rays;
 mod node_lock;
 mod node_wait;
@@ -85,6 +86,14 @@ pub(crate) fn thread_block() -> usize {
         Some(slot) if array != 0 => unsafe { ((array + slot as usize * 8) as *const usize).read() },
         _ => 0,
     }
+}
+
+/// What goes in after everything else: three hot spots of the engine's own code ([`hotspots`]).
+///
+/// # Safety
+/// As [`install`], and nothing else is put in after it.
+pub unsafe fn finish(base: usize, info: &darner_pe::ImageInfo) {
+    hotspots::install(base, info);
 }
 
 /// Puts all of them in place.

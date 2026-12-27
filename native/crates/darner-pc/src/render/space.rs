@@ -77,6 +77,17 @@ const KEPT: u64 = 300;
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good.
 const SPARE: usize = 12;
+/// The same while the card's memory is short. (From Tequila's native `render/space.rs`, its pull request 73, GPL-3.0-or-later.)
+const LOW_SHORT: usize = (8 << 20) / GRANULE as usize;
+const SPARE_SHORT: usize = 4;
+
+fn low_limit(short: bool) -> usize {
+    if short { LOW_SHORT } else { LOW }
+}
+
+fn spare_limit(short: bool) -> usize {
+    if short { SPARE_SHORT } else { SPARE }
+}
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -118,6 +129,8 @@ struct Tiles {
     heap: Option<Heap>,
     /// How many of its tiles are dealt out.
     used: u32,
+    /// Entries still in Backing::empty for this slot. Only the last may return the heap.
+    pending: usize,
     /// For each tile the places in the windows it was mapped to; some show another one by now. None for a heap that is somebody's as a whole:
     /// that stays for good.
     shows: Vec<Vec<Place>>,
@@ -125,10 +138,10 @@ struct Tiles {
 
 impl Tiles {
     fn whole(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: Vec::new() }
+        Tiles { heap: Some(heap), used: 0, pending: 0, shows: Vec::new() }
     }
     fn dealt(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
+        Tiles { heap: Some(heap), used: 0, pending: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -208,6 +221,9 @@ struct Named {
     /// The frame it began in.
     frame: u64,
 }
+
+/// The kinds [`Space::given`] counts.
+pub(crate) const FROM_THE_PC: [&str; 3] = ["views that last", "views of a draw's", "numbers of draws"];
 
 /// Why somebody has the title's own memory shown in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +355,8 @@ pub(crate) struct Counts {
     pub(crate) instead: AtomicU64,
     /// Buffers of the card's alone that lie in the title's own memory, because something needs that in the same 64 KiB.
     pub(crate) with_others: AtomicU64,
+    /// What the card was given of the title's own memory, which it reads over the bus: how often and how many bytes, by [`FROM_THE_PC`].
+    pub(crate) from_the_pc: [[AtomicU64; 2]; 3],
     /// Blocks that came from somewhere else than the title's heaps.
     pub(crate) by_address: AtomicU64,
     /// Granules with a second address now, and constants that got none.
@@ -660,6 +678,15 @@ impl Space {
     #[inline]
     pub(crate) fn may_go(&self, address: u64) -> bool {
         address < SPAN && self.shown_at(address / GRANULE) & (LOOSE | NAMED) != 0
+    }
+
+    /// Counts a view or a draw's numbers that the card is given in the title's own memory (`kind`: see [`FROM_THE_PC`]).
+    #[inline]
+    pub(crate) fn given(&self, kind: usize, address: u64, len: u64) {
+        if address < SPAN && self.shown(address).is_some() {
+            self.counts.from_the_pc[kind][0].fetch_add(1, Relaxed);
+            self.counts.from_the_pc[kind][1].fetch_add(len, Relaxed);
+        }
     }
 
     /// The window an address lies in, if there is one yet.
@@ -1170,6 +1197,7 @@ impl Space {
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
                 if heap.used == 0 {
+                    heap.pending += 1;
                     b.empty.push_back((now, tile.0, Instant::now()));
                 }
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
@@ -1188,7 +1216,7 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.free.len() < low_limit(card::short()) || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1218,7 +1246,7 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
+                let (gone, more) = (self.past(&mut b), b.free.len() < low_limit(card::short()));
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1265,20 +1293,29 @@ impl Space {
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
     fn heaps_go(&self, b: &mut Backing, now: u64) {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
+        // We hold the backing lock. Only a successful return changes this count during the loop.
+        let mut remaining = None;
+        let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
         while let Some(&(since, n, at)) = b.empty.front()
             && (since + KEPT <= now || card::is_done_with(at))
         {
             b.empty.pop_front();
-            let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
+            let heap = &mut b.heaps[n as usize];
+            heap.pending -= 1;
             // (Used again since: if it ran empty again, that is written down behind this one.)
-            if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
+            if heap.pending != 0 || !idle(heap) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= SPARE {
+            let count = remaining.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
+            if *count <= spare_limit(card::short()) {
+                b.heaps[n as usize].pending += 1;
                 spared.push((now, n, Instant::now()));
                 continue;
             }
-            going.extend(self.nothing_leads_to(b, n));
+            if let Some(heap) = self.nothing_leads_to(b, n) {
+                going.push(heap);
+                *count -= 1;
+            }
         }
         b.empty.extend(spared);
         if !going.is_empty() {
@@ -1356,7 +1393,7 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        if b.free.len() < low_limit(card::short()) && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
@@ -1737,6 +1774,13 @@ impl Space {
             });
             (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
         };
+        let from_the_pc = {
+            let b = self.lock();
+            let with_buffers = b.meant.values().filter(|m| m.buffers != 0).count();
+            let given: Vec<String> =
+                FROM_THE_PC.iter().zip(&c.from_the_pc).map(|(name, [n, bytes])| format!("{} {name} with {} MiB", n.load(Relaxed), bytes.load(Relaxed) >> 20)).collect();
+            format!("; of the title's memory the card reads over the bus: {with_buffers} granules under buffers that both use, given so far as {}", given.join(", "))
+        };
         format!(
             "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead, {} \
              when needed at once; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
@@ -1769,6 +1813,7 @@ impl Space {
                 let cached = b.cached.as_ref().map_or(String::new(), |c| format!(", the last {} MiB with a copy on the card: {}", c.len() >> 20, c.line()));
                 format!("; the frames' data: {} MiB of the card's and {} MiB of ordinary memory{cached}", b.on_card >> 20, (b.len - b.on_card) >> 20)
             })
+            + &from_the_pc
             + "; "
             + &self.mapper.line()
     }

@@ -69,6 +69,7 @@ use crate::emit::shader::{
 mod early;
 mod forms;
 mod guarded;
+mod hidden;
 mod mesh;
 #[cfg(test)]
 mod tests;

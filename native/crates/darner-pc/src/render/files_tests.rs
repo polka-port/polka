@@ -28,7 +28,7 @@ impl Shows for Slots {
     }
     fn arrived(&self, slot: u32, turn: u32, now: &dyn Fn() -> Seen) {
         let (what, coming) = match now() {
-            Seen::Here { what, coming } => (what, coming),
+            Seen::Here { what, coming, .. } => (what, coming),
             Seen::Coming => (None, true),
             Seen::Nothing => (None, false),
         };
@@ -164,7 +164,7 @@ fn a_texture_is_shown_when_its_last_byte_is_there() {
     // (The texture's first level is the file's third.)
     assert_eq!(b.said(), [(40, 3, Some((0, u32::MAX)), false), (41, 1, Some((0, u32::MAX)), false)]);
     b.holds(handle, &file, 2);
-    let Seen::Here { what: Some(now), coming: false } = f.view(handle, 42, 1, Some(&[0, 4, 0x1688, 0, 3, 2, 0, 0, 0, 0])) else { panic!("it is there") };
+    let Seen::Here { what: Some(now), coming: false, .. } = f.view(handle, 42, 1, Some(&[0, 4, 0x1688, 0, 3, 2, 0, 0, 0, 0])) else { panic!("it is there") };
     assert_eq!([0, 4, 5].map(|n| now.words[n]), [98, 1, 2]);
     println!("{}", f.line());
     b.quiet();
@@ -182,7 +182,7 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     f.settle();
     b.holds(handle, &file, 4);
     // A view that asks for the finest has the finest there is.
-    assert!(matches!(f.view(handle, 9, 1, Some(&view_from(1))), Seen::Here { what: Some(_), coming: false }));
+    assert!(matches!(f.view(handle, 9, 1, Some(&view_from(1))), Seen::Here { what: Some(_), coming: false, .. }));
 
     let (from, to) = file.levels(1, 4, 0);
     p.set_levels(handle, 1);
@@ -190,7 +190,7 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     b.read(handle, from, &file.tiled[from as usize..to as usize], true);
     b.holds(handle, &file, 4);
     p.issued(handle);
-    assert!(matches!(f.view(handle, 9, 1, Some(&view_from(1))), Seen::Here { what: Some(_), coming: true }));
+    assert!(matches!(f.view(handle, 9, 1, Some(&view_from(1))), Seen::Here { what: Some(_), coming: true, .. }));
     f.settle();
     b.holds(handle, &file, 1);
     let fine = b.texture(handle).expect("a texture");
@@ -457,7 +457,7 @@ impl Shows for Last {
         self.held_up();
         let its = &mut lock(&self.0)[slot as usize];
         match now() {
-            Seen::Here { what, coming } => *its = (what.map(|t| t.resource().clone()), coming),
+            Seen::Here { what, coming, .. } => *its = (what.map(|t| t.resource().clone()), coming),
             Seen::Coming => its.1 = true,
             Seen::Nothing => *its = (None, false),
         }

@@ -143,7 +143,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
-pub use lower::{with_rooted, with_tables,
+pub use lower::{with_agreed_branches, with_rooted, with_tables,
     host_amd, host_float_bits, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave,
     set_host_nvidia, set_host_ray_queries,
 };
@@ -370,8 +370,16 @@ pub(crate) mod polka {
     pub(crate) static ROAD_NORMALS: Switch = Switch::new("POLKA_ROAD_NORMALS");
     /// Rows of the tables' constant buffers that the driver does not know in graphics programs (`Lower::rooted_row_zero` in `lower.rs`).
     pub(crate) static UNKNOWN_ROWS: Switch = Switch::new("POLKA_UNKNOWN_ROWS");
+    /// The programs ahead of the pixel program (mesh, vertex) read those rows where the code names them (`Lower::rooted_row_zero`): only
+    /// with `POLKA_KNOWN_ROWS_AHEAD=1`, until a drive has shown the picture and the time with it.
+    pub(crate) fn known_rows_ahead() -> bool {
+        static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| std::env::var("POLKA_KNOWN_ROWS_AHEAD").is_ok_and(|v| v.trim() == "1"))
+    }
     /// Mesh programs in groups of one host wave (`shader.rs`, `fold_mesh`).
     pub(crate) static FOLD_MESH: Switch = Switch::new("POLKA_FOLD_MESH");
+    /// A mesh group of an instance the game hides says no counts and writes nothing (`bitcode/opt/lean/hidden.rs`).
+    pub(crate) static MESH_HIDDEN: Switch = Switch::new("POLKA_MESH_HIDDEN");
     /// Reads of compute programs made where they are first sure to be needed (`bitcode/opt/lean/early.rs`): only with `POLKA_EARLY_READS=1`. The
     /// one time a pack with it was played (12-24, with `POLKA_RAY_STANDS` new as well) the card was lost; why is not known.
     pub(crate) fn early_reads() -> bool {

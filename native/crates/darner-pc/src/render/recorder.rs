@@ -278,6 +278,12 @@ impl Renderer {
                 views.born(object);
             }
         }));
+        let of = Arc::downgrade(&views);
+        textures.on_rest(Box::new(move |these| {
+            if let Some(views) = of.upgrade() {
+                views.rest(these);
+            }
+        }));
         let of = Arc::downgrade(&space);
         textures.on_leaving(Box::new(move |address, len| {
             if let Some(space) = of.upgrade() {
@@ -322,6 +328,9 @@ impl Renderer {
     /// The texture of an object, if something was done with it so far or is now (`written`: shaders are to write it).
     pub(crate) fn texture(&self, object: usize, written: bool) -> Option<Arc<Tex>> {
         let there = self.textures.get(object);
+        if let Some(t) = there.as_ref().filter(|_| written) {
+            self.textures.is_written(t);
+        }
         if there.is_some() || !written {
             return there;
         }
@@ -443,6 +452,7 @@ impl Renderer {
         self.kept.frame();
         self.uploads.frame();
         self.space.frame();
+        self.textures.let_rest(super::rest::Left::now());
         self.textures.frame();
         self.views.frame();
         self.rays.frame();
@@ -614,6 +624,8 @@ struct Batch {
 
 /// What a record of a [`Batch`] holds: addresses first, then words, then the groups.
 struct BatchShape {
+    /// Same key as the signature cache, so the next compatible draw can append directly.
+    key: (usize, Vec<(u32, u8, u32)>),
     signature: ID3D12CommandSignature,
     stride: u32,
     /// The parameters it sets.
@@ -641,7 +653,8 @@ pub(crate) fn batched_so_far() -> (u64, u64) {
 }
 
 impl BatchShape {
-    fn new(device: &ID3D12Device, root: &ID3D12RootSignature, touched: &[(u32, u8, u32)]) -> Option<BatchShape> {
+    fn new(device: &ID3D12Device, root: &ID3D12RootSignature, key: &(usize, Vec<(u32, u8, u32)>)) -> Option<BatchShape> {
+        let touched = &key.1;
         let mut arguments = Vec::with_capacity(touched.len() + 1);
         let (mut bytes, mut mask) = (0u32, 0u64);
         for &(param, kind, count) in touched {
@@ -669,7 +682,7 @@ impl BatchShape {
         let mut signature: Option<ID3D12CommandSignature> = None;
         // SAFETY: a description that lives for the call; the root signature of the pipeline whose draws it is for.
         match unsafe { device.CreateCommandSignature(&desc, if mask == 0 { None } else { Some(root) }, &mut signature) } {
-            Ok(()) => signature.map(|signature| BatchShape { signature, stride, mask }),
+            Ok(()) => signature.map(|signature| BatchShape { key: key.clone(), signature, stride, mask }),
             Err(e) => {
                 tracing::warn!("PC renderer: mesh draws of one kind stay apart: the card refuses an order for {} arguments of {stride} bytes ({e}): {touched:?}", arguments.len());
                 None
@@ -698,6 +711,18 @@ struct Fixed {
     index: Option<(u64, u32, bool)>,
 }
 
+/// Whether the depth pyramid of the first depth pass is left out: a measurement, never for play (`POLKA_PROBE_OLD_PYRAMID=1`).
+fn old_pyramid() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("POLKA_PROBE_OLD_PYRAMID").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::warn!("PC renderer: POLKA_PROBE_OLD_PYRAMID=1: a measurement, not for play: the main pass is culled by the depth pyramid of the frame before");
+        }
+        on
+    })
+}
+
 /// See the module.
 pub(crate) struct Recorder {
     sun_scene: Option<pt_sun::Scene>,
@@ -720,6 +745,8 @@ pub(crate) struct Recorder {
     said: Vec<Said>,
     /// Something was recorded that is worth running.
     worked: bool,
+    /// A measurement only (`POLKA_PROBE_OLD_PYRAMID=1`): the first step of the depth pyramid of the first depth pass was left out, so are its next two.
+    old_pyramid: bool,
     pub(crate) tracker: Tracker,
     tally: Tally,
     /// Graphics, compute.
@@ -824,6 +851,7 @@ impl Recorder {
             inbox,
             said: Vec::new(),
             worked: false,
+            old_pyramid: false,
             tracker: Tracker::default(),
             tally: Tally::default(),
             sets: Default::default(),
@@ -988,10 +1016,16 @@ impl Recorder {
         self.touched.sort_unstable();
         self.touched.dedup_by_key(|t| t.0);
         let key = (self.sets[0].signature, std::mem::take(&mut self.touched));
+        // Only reuse the layout. Every draw gets its own addresses, constants and group count.
+        let append = self.batch.borrow().as_ref().is_some_and(|b| b.state == self.state && b.count < b.room && b.shape.key == key);
+        if append {
+            self.touched = key.1;
+            return self.append_mesh(groups);
+        }
         let shape = match self.shapes.get(&key) {
             Some(shape) => shape.clone(),
             None => {
-                let shape = made.signature.as_ref().and_then(|root| BatchShape::new(&self.r.device, root, &key.1)).map(Arc::new);
+                let shape = made.signature.as_ref().and_then(|root| BatchShape::new(&self.r.device, root, &key)).map(Arc::new);
                 self.shapes.insert(key.clone(), shape.clone());
                 shape
             }
@@ -1001,15 +1035,17 @@ impl Recorder {
             self.flush();
             return false;
         };
-        let goes_on = self.batch.borrow().as_ref().is_some_and(|b| b.state == self.state && Arc::ptr_eq(&b.shape, &shape) && b.count < b.room);
-        if !goes_on {
-            self.flush();
-            let room = (4096 / shape.stride).clamp(4, 64);
-            let (at, to) = self.room(u64::from(room * shape.stride), 8);
-            *self.batch.borrow_mut() = Some(Batch { shape: shape.clone(), state: self.state, at, to: to as usize, room, count: 0 });
-        }
+        self.flush();
+        let room = (4096 / shape.stride).clamp(4, 64);
+        let (at, to) = self.room(u64::from(room * shape.stride), 8);
+        *self.batch.borrow_mut() = Some(Batch { shape, state: self.state, at, to: to as usize, room, count: 0 });
+        self.append_mesh(groups)
+    }
+
+    fn append_mesh(&mut self, groups: u32) -> bool {
         let mut waits = self.batch.borrow_mut();
         let b = waits.as_mut().expect("just made");
+        let shape = &b.shape;
         let set = &self.sets[0];
         // SAFETY: room of ours in the tables' buffer, a record's worth for each of `room`.
         unsafe {
@@ -1019,7 +1055,7 @@ impl Recorder {
                     to.cast::<u64>().write_unaligned(set.values[param as usize]);
                     to = to.add(8);
                 } else {
-                    let words = set.blocks.iter().position(|b| b.0 == param).map_or([0u32; 64], |n| set.words[n]);
+                    let words = set.blocks.iter().position(|b| b.0 == param).map_or(&[0u32; 64], |n| &set.words[n]);
                     std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), to, 4 * count as usize);
                     to = to.add(4 * count as usize);
                 }
@@ -1401,17 +1437,17 @@ impl Recorder {
                 Work::Groups { count } => {
                     // A measurement, never for play (`POLKA_PROBE_ONE_GROUP=1`): each mesh draw runs one group, so the clock shows what a draw
                     // costs by itself, apart from its groups. Either way the groups asked for are counted and said now and then.
-                    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    static ONE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
                     static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     static GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let one = *ONE.get_or_init(|| std::env::var("POLKA_PROBE_ONE_GROUP").is_ok_and(|v| v.trim() == "1"));
+                    let one = *ONE.get_or_init(|| std::env::var("POLKA_PROBE_ONE_GROUP").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n <= 1));
                     let groups = GROUPS.fetch_add(u64::from(count), Relaxed) + u64::from(count);
                     let draws = DRAWS.fetch_add(1, Relaxed) + 1;
                     if draws % 500_000 == 0 {
                         let (together, orders) = batched_so_far();
                         tracing::info!("PC renderer: mesh draws so far {draws}, their groups {groups}, {:.1} a draw; {together} went together in {orders} orders", groups as f64 / draws as f64);
                     }
-                    let groups = if one { count.min(1) } else { count };
+                    let groups = one.map_or(count, |most| count.min(most));
                     if !together || !self.batched(made, groups) {
                         self.materialize(&list);
                         list.DispatchMesh(groups, 1, 1)
@@ -1578,6 +1614,35 @@ impl Recorder {
                         self.write_down(pipe, "LEFT OUT (Ray Reconstruction steadies it)", None, None, None);
                         return;
                     }
+                }
+            }
+            if !ours && super::alternate::leaves_out(self.hashes()[0]) {
+                self.worked = true;
+                self.give(|g| g.dispatch(object as u64, Went::Rested, false));
+                self.write_down(pipe, "LEFT OUT (it runs every other frame)", None, None, None);
+                return;
+            }
+            // A measurement, never for play (`POLKA_PROBE_OLD_PYRAMID=1`): the pyramid of depths the engine makes of its first depth pass is not
+            // made, so what it leaves out of the main pass is judged by the pyramid of the whole depth of the frame before, as its first depth pass
+            // is already. Things that come into sight are a frame late with it. It says how much a pyramid of all that hides would save.
+            if !ours && old_pyramid() {
+                let leave = match self.hashes()[0] {
+                    Some(0x4268_3eeb_ec08_1520) => {
+                        self.old_pyramid = true;
+                        true
+                    }
+                    Some(0x8284_9f7a_6142_08eb) => self.old_pyramid,
+                    Some(0x9afd_549c_4f53_0901) => std::mem::take(&mut self.old_pyramid),
+                    _ => {
+                        self.old_pyramid = false;
+                        false
+                    }
+                };
+                if leave {
+                    self.worked = true;
+                    self.give(|g| g.dispatch(object as u64, Went::Rested, false));
+                    self.write_down(pipe, "LEFT OUT (a measurement: the pyramid of the frame before stays)", None, None, None);
+                    return;
                 }
             }
             if super::pt::requested() && pipe == Pipe::Compute
@@ -1816,6 +1881,7 @@ impl Recorder {
             r.why("arguments of the card's outside the space");
             return false;
         };
+        r.space.given(2, address, 20);
         // A measurement, never for play (`POLKA_PROBE_NO_INDIRECT=1`): the draws whose numbers the card holds are left out, so the clock
         // shows their share. They are counted either way and said now and then.
         static NONE_OF_THEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1825,6 +1891,17 @@ impl Recorder {
             tracing::info!("PC renderer: draws with the card's own numbers so far {count} (kind {kind} the last)");
         }
         if *NONE_OF_THEM.get_or_init(|| std::env::var("POLKA_PROBE_NO_INDIRECT").is_ok_and(|v| v.trim() == "1")) {
+            return true;
+        }
+        // A measurement, never for play (`POLKA_PROBE_ONE_GROUP=1`): a mesh draw whose numbers the card holds runs one group, whatever they say, so
+        // the clock shows what such a draw costs by itself. The picture is wrong with it.
+        // (`POLKA_PROBE_ONE_GROUP=0`: no group at all, so only what is set for the draw is left.)
+        static ONE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let one = *ONE.get_or_init(|| std::env::var("POLKA_PROBE_ONE_GROUP").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n <= 1));
+        if let (3, Some(groups)) = (kind, one) {
+            // SAFETY: the caller's list, with a mesh program's pipeline.
+            unsafe { list.DispatchMesh(groups, 1, 1) };
+            self.tally.indirect += 1;
             return true;
         }
         // SAFETY: a live buffer, a signature of ours; the caller's list.

@@ -149,15 +149,24 @@ pub(crate) fn kept_with(memory: u64) -> usize {
     }
 }
 
-/// As many as stay on this one.
-pub(crate) fn kept_here() -> usize {
+/// How many may stay so that this many made at a start ([`super::programs::Programs::ahead`]) all are, with an eighth left for what is new.
+pub(crate) fn room_for(drawn: usize) -> usize {
+    drawn.div_ceil(7) * 8
+}
+
+/// The bytes of memory this PC has.
+pub(crate) fn memory_here() -> u64 {
     // SAFETY: a plain question; the structure says how large it is.
-    let memory = unsafe {
+    unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         if GlobalMemoryStatusEx(&mut all) == 0 { 0 } else { all.ullTotalPhys }
-    };
-    kept_with(memory)
+    }
+}
+
+/// As many as stay on this one.
+pub(crate) fn kept_here() -> usize {
+    kept_with(memory_here())
 }
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
@@ -177,7 +186,13 @@ impl Made {
 
     fn there(&self) -> Option<&State> {
         // SAFETY: a box of [`Self::finish`]'s, or null. Who takes it away lets nobody have it who may still use it ([`Pipelines::turn`]).
-        unsafe { self.state.load(Ordering::SeqCst).as_ref() }
+        let now = || unsafe { self.state.load(Ordering::SeqCst).as_ref() };
+        // [`Self::take`] has it away for a moment while it looks whether a draw wanted it, and puts it back if one did: a draw that looks just then
+        // waits for that, or its picture would lack the draw. (From Darner b34f30b1 by way of Vodka Continued's pull request 523, GPL-3.0-or-later.)
+        now().or_else(|| {
+            let _whole = lock(&self.done);
+            now()
+        })
     }
 
     /// Sets the pipeline state in `list`. False: there is none (yet).

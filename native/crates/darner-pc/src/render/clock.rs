@@ -801,7 +801,7 @@ mod tests {
         let list_of = |kinds: &[u64]| {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default() };
+                let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default(), counted: false, tail: false };
                 for &kind in kinds {
                     clock.mark(&mut open, kind, || format!("work {kind}"));
                 }

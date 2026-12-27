@@ -235,8 +235,10 @@ pub(crate) fn line() -> String {
 
 // ---- The render targets' pool --------------------------------------------------------------------------------------------------------------
 
-/// How many pages the game may lay its render targets over at one time: 2 GiB of them, enough for every size of picture.
-const POOL_PAGES: usize = 0x8000;
+/// How many pages the game may lay its render targets over at one time: 3 GiB of them. At 3840x2160 with DLAA and the highest settings a scene wants
+/// 2,406 MiB at once, and with 2 GiB the engine stopped at its start. (From Darner 1427d030 by way of Vodka Continued's pull request 521,
+/// GPL-3.0-or-later.)
+const POOL_PAGES: usize = 0xC000;
 /// The table of the pages' numbers, moved to where that many fit.
 static POOL_TABLE: AtomicUsize = AtomicUsize::new(0);
 
@@ -260,7 +262,32 @@ pub(crate) extern "system" fn pool_range(bytes: usize) -> usize {
 pub(crate) fn in_pool(at: u64) -> bool {
     POOL_RANGES.read().unwrap_or_else(PoisonError::into_inner).iter().any(|[from, to]| (*from as u64..*to as u64).contains(&at))
 }
-extern "system" fn pool_page(_at: usize, _number: u64) {}
+/// Which page of the pool the engine lays behind each address of 64 KiB, by the pages' numbers.
+static POOL_LAID: RwLock<std::collections::BTreeMap<usize, u32>> = RwLock::new(std::collections::BTreeMap::new());
+
+extern "system" fn pool_page(at: usize, number: u64) {
+    if !crate::render::rest_tracks() {
+        return;
+    }
+    let mut laid = POOL_LAID.write().unwrap_or_else(PoisonError::into_inner);
+    match u32::try_from(number) {
+        // (Nought takes the page away.)
+        Ok(number) if (1..=POOL_PAGES as u32).contains(&number) => laid.insert(at / PAGE, number),
+        _ => laid.remove(&(at / PAGE)),
+    };
+}
+
+/// The numbers of the pool's pages behind so many bytes at `at`, up to [`pool_pages_most`]. What lies on a page with another thing of the pool's is
+/// used by turns with it: on the console the one that is written has the page, and what the other had there is gone.
+pub(crate) fn pool_pages(at: u64, bytes: u64) -> Vec<u32> {
+    let (first, end) = (at as usize / PAGE, (at + bytes).div_ceil(PAGE as u64) as usize);
+    POOL_LAID.read().unwrap_or_else(PoisonError::into_inner).range(first..end.max(first)).map(|(_, &number)| number).collect()
+}
+
+/// The largest number a page of the pool has.
+pub(crate) const fn pool_pages_most() -> usize {
+    POOL_PAGES
+}
 
 // ---- The block of the frames' data ---------------------------------------------------------------------------------------------------------
 

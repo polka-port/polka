@@ -96,6 +96,10 @@ pub(crate) struct Buffers {
     books: Mutex<Books>,
     /// Those shown where they lie, by object: address and bytes.
     in_place: Mutex<HashMap<usize, (u64, u64)>>,
+    /// Those shown in place so far by their bind bits and memory flags: how many, and their bytes.
+    in_place_kinds: Mutex<BTreeMap<(u16, u16), (u64, u64)>>,
+    /// The measurement of `POLKA_PROBE_HOLD_SHARED`: buffers both use that got the card's memory, with a sum of the bytes that went there last.
+    probed: Mutex<HashMap<usize, Probed>>,
     /// Is told of the view record a buffer of constants was made with (the device wrote it, not the function that says so for the others).
     constants: Box<dyn Fn(usize) + Send + Sync>,
     /// Is told of bytes that the card finds somewhere else from now on ([`Space::hold`]): views of them may be there already.
@@ -132,6 +136,32 @@ struct Counts {
 ///
 /// The game's memory comes and goes in whole pages of ours, so a byte of each is enough. (Windows has a function that says it, but it goes over all
 /// the memory round the address that is of the same kind, a page at a time: up to a millisecond, and a hundred models can arrive in one frame.)
+/// A buffer of the measurement `POLKA_PROBE_HOLD_SHARED`.
+struct Probed {
+    address: u64,
+    len: u64,
+    sum: u64,
+    kind: (u16, u16),
+    /// Unlocks so far, and how often its bytes were other ones with no unlock since the look before.
+    unlocks: u32,
+    loose: u32,
+}
+
+/// A sum of a buffer's bytes as they are now.
+///
+/// # Safety
+/// The bytes are readable.
+unsafe fn sum_of(address: u64, len: u64) -> u64 {
+    // SAFETY: the caller's.
+    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, len as usize) };
+    let mut sum = 0xcbf2_9ce4_8422_2325u64;
+    let mut words = bytes.chunks_exact(8);
+    for w in &mut words {
+        sum = (sum ^ u64::from_le_bytes(w.try_into().unwrap_or([0; 8]))).wrapping_mul(0x100_0000_01b3).rotate_left(23);
+    }
+    words.remainder().iter().fold(sum, |sum, &b| (sum ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
 fn readable(address: u64, len: u64) -> bool {
     let next = (address + 1).next_multiple_of(GRANULE);
     std::iter::once(address).chain((next..address + len).step_by(GRANULE as usize)).all(|at| files::copied(at, &mut [0]))
@@ -139,7 +169,7 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, known: Known::default(), counts: Counts::default(), whys: Mutex::default() }
+        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), in_place_kinds: Mutex::default(), probed: Mutex::default(), constants, moved, known: Known::default(), counts: Counts::default(), whys: Mutex::default() }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -242,11 +272,20 @@ impl Buffers {
             }
             return;
         }
-        let shown = if s.coherent() && self.may_be_shown(&s) {
+        // A measurement, never for play (`POLKA_PROBE_HOLD_SHARED=1`): buffers both use that the card only reads get the card's memory and one copy,
+        // so the clock and the bus counter show what reading them over the bus costs. What the processor writes there later never arrives.
+        static HELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let probe = *HELD.get_or_init(|| std::env::var("POLKA_PROBE_HOLD_SHARED").is_ok_and(|v| v.trim() == "1"))
+            && s.bind & UNORDERED == 0
+            && s.flags & READ_BACK == 0;
+        let shown = if s.coherent() && !probe && self.may_be_shown(&s) {
             match self.space.show(s.address, s.len, Wants::Buffer) {
                 Ok(true) => {
                     self.counts.shown.fetch_add(1, Relaxed);
                     self.in_place().insert(object, (s.address, s.len));
+                    let mut kinds = self.in_place_kinds.lock().unwrap_or_else(|e| e.into_inner());
+                    let kind = kinds.entry((s.bind, s.flags)).or_default();
+                    *kind = (kind.0 + 1, kind.1 + s.len);
                     true
                 }
                 Ok(false) => {
@@ -270,6 +309,12 @@ impl Buffers {
                     } else if readable(s.address, s.len) {
                         // SAFETY: just looked.
                         unsafe { self.put(s.address, s.address as usize, s.len) };
+                        if probe && s.coherent() {
+                            // SAFETY: just looked.
+                            let sum = unsafe { sum_of(s.address, s.len) };
+                            let it = Probed { address: s.address, len: s.len, sum, kind: (s.bind, s.flags), unlocks: 0, loose: 0 };
+                            self.probed.lock().unwrap_or_else(|e| e.into_inner()).insert(object, it);
+                        }
                     } else {
                         self.why("memory the processor cannot read");
                     }
@@ -338,6 +383,13 @@ impl Buffers {
                 self.put_whole(object, &s, from);
             }
         }
+        if let Some(p) = self.probed.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&object)
+            && readable(p.address, p.len)
+        {
+            // SAFETY: just looked.
+            p.sum = unsafe { sum_of(p.address, p.len) };
+            p.unlocks += 1;
+        }
         self.took(began);
     }
 
@@ -362,6 +414,7 @@ impl Buffers {
     }
 
     fn let_go(&self, object: usize) -> bool {
+        self.probed.lock().unwrap_or_else(|e| e.into_inner()).remove(&object);
         let both = self.in_place().remove(&object);
         if let Some((address, len)) = both {
             self.space.no_longer(address, len);
@@ -442,7 +495,43 @@ impl Buffers {
             n(&c.microseconds) as f64 / 1000.0,
             self.known.line(),
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
-        )
+        ) + &{
+            let (now, bytes) = {
+                let here = self.in_place();
+                (here.len(), here.values().map(|&(_, len)| len).sum::<u64>())
+            };
+            let kinds = self.in_place_kinds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kinds: Vec<_> = kinds.iter().map(|(&(bind, flags), &(n, bytes))| (bytes, n, bind, flags)).collect();
+            kinds.sort_unstable_by(|a, b| b.cmp(a));
+            let kinds: Vec<String> = kinds.iter().take(12).map(|(bytes, n, bind, flags)| format!("bind {bind:#x} flags {flags:#x}: {n} with {} KiB", bytes >> 10)).collect();
+            format!("; shown in place now: {now} with {} KiB; so far by kind: {}", bytes >> 10, kinds.join(", "))
+        } + &{
+            let mut probed = self.probed.lock().unwrap_or_else(|e| e.into_inner());
+            if probed.is_empty() {
+                String::new()
+            } else {
+                // (Kind: buffers, their KiB, those unlocked at all, those written with no unlock since the last line, and ever.)
+                let mut kinds: BTreeMap<(u16, u16), [u64; 5]> = BTreeMap::new();
+                for p in probed.values_mut() {
+                    let now = if readable(p.address, p.len) {
+                        // SAFETY: just looked.
+                        unsafe { sum_of(p.address, p.len) }
+                    } else {
+                        p.sum
+                    };
+                    let other = now != p.sum;
+                    p.sum = now;
+                    p.loose += u32::from(other);
+                    let k = kinds.entry(p.kind).or_default();
+                    *k = [k[0] + 1, k[1] + (p.len >> 10), k[2] + u64::from(p.unlocks != 0), k[3] + u64::from(other), k[4] + u64::from(p.loose != 0)];
+                }
+                let kinds: Vec<String> = kinds
+                    .iter()
+                    .map(|((bind, flags), k)| format!("bind {bind:#x} flags {flags:#x}: {} with {} KiB, {} unlocked, {} written with no unlock since the last line, {} ever", k[0], k[1], k[2], k[3], k[4]))
+                    .collect();
+                format!("; held for the measurement: {}", kinds.join("; "))
+            }
+        }
     }
 }
 

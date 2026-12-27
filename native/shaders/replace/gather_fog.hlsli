@@ -19,11 +19,20 @@
 // far, there the last one wins, as in the title's own program, and which one that is changes from run to run.
 
 #ifndef GATHER_CLASS
-#error GATHER_CLASS is 0, 1, 2 or 3
+#error GATHER_CLASS is 0, 1, 2, 3 or 16
 #endif
-#define AHEAD (GATHER_CLASS & 2)
-#define SHADOW_FIRST (GATHER_CLASS == 0)
-#if GATHER_CLASS == 0
+// Class 16 is class 0 with a second set of tile lists (so CoreRunner's gather_classified.hlsli has it, and the pack's bindings are class 0's):
+// the class's number picks the list, GATHER_SHAPE everything else.
+#if GATHER_CLASS == 16
+#define GATHER_SHAPE 0
+#elif GATHER_CLASS >= 0 && GATHER_CLASS <= 3
+#define GATHER_SHAPE GATHER_CLASS
+#else
+#error GATHER_CLASS is 0, 1, 2, 3 or 16
+#endif
+#define AHEAD (GATHER_SHAPE & 2)
+#define SHADOW_FIRST (GATHER_SHAPE == 0)
+#if GATHER_SHAPE == 0
 #define TAPS_AT_ONCE 3u
 #else
 #define TAPS_AT_ONCE 2u
@@ -33,13 +42,13 @@
 #else
 #define WHERE(c) [branch] if (c)
 #endif
-#define GATHER_LIGHTS (GATHER_CLASS & 1)
-#define GATHER_CLOUDS (GATHER_CLASS & 2)
-#if GATHER_CLASS == 0
+#define GATHER_LIGHTS (GATHER_SHAPE & 1)
+#define GATHER_CLOUDS (GATHER_SHAPE & 2)
+#if GATHER_SHAPE == 0
 #define REG(a, b, c, d) a
-#elif GATHER_CLASS == 1
+#elif GATHER_SHAPE == 1
 #define REG(a, b, c, d) b
-#elif GATHER_CLASS == 2
+#elif GATHER_SHAPE == 2
 #define REG(a, b, c, d) c
 #else
 #define REG(a, b, c, d) d

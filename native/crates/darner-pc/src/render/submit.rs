@@ -54,6 +54,11 @@ pub(crate) fn tail_beside() -> bool {
         on
     })
 }
+/// Whether a wait for a word that already says as much is left out (`POLKA_SKIP_MET_WAITS=0`: every wait goes to the card).
+fn met_waits_skipped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("POLKA_SKIP_MET_WAITS").is_ok_and(|v| v.trim() == "0"))
+}
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
 
@@ -319,6 +324,11 @@ impl Submission {
                         }
                         _ => self.lost(open, &self.counts.wrong),
                     }
+                }
+                // (A word that already says so much holds nothing back: the lists before and behind the wait stay one call. CoreRunner leaves
+                // out the waits on fences that are met in the same way, GPL-3.0, engine-xbs/crates/inspector-gpu/src/queues.rs.)
+                Order::Wait { address, value } if met_waits_skipped() && self.signals.met(address, value) => {
+                    labels::went("met", which, address, value);
                 }
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);
@@ -714,6 +724,8 @@ struct Signal {
     /// Whether somebody signals the fence as the word is written: a queue, or [`Signals::told`].
     followed: bool,
     last: u64,
+    /// It was written with less than it had: what it says now may not hold when a queue comes to a wait.
+    fell: bool,
 }
 
 /// A word and its fence that do not say the same yet.
@@ -733,6 +745,8 @@ struct Signals {
     any: AtomicBool,
     wake: Event,
     waits: AtomicU64,
+    /// Waits left out, for the word said as much already.
+    met: AtomicU64,
     writes: AtomicU64,
     told: AtomicU64,
     /// Waits for words nobody was seen to write; writes of less than was there; words whose memory was gone.
@@ -752,6 +766,7 @@ impl Signals {
             any: AtomicBool::new(false),
             wake,
             waits: AtomicU64::new(0),
+            met: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             told: AtomicU64::new(0),
             strange: AtomicU64::new(0),
@@ -769,12 +784,13 @@ impl Signals {
                 // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
                 let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
                     .inspect_err(|why| tracing::error!("PC renderer: no fence for word {address:#x}: {why}")).ok()?;
-                e.insert(Signal { fence, followed: false, last: 0 })
+                e.insert(Signal { fence, followed: false, last: 0, fell: false })
             }
         };
         if let Some(value) = value {
             if value < s.last {
                 self.fell.fetch_add(1, Relaxed);
+                s.fell = true;
             }
             s.last = value;
             if !std::mem::replace(&mut s.followed, true) {
@@ -794,6 +810,18 @@ impl Signals {
             return;
         }
         self.is_late(Late { address, value, fence, by_card: true });
+    }
+
+    /// Whether the word's fence has come to `value` already, and only ever rose: a wait for it would let the queue through at once.
+    fn met(&self, address: u64, value: u64) -> bool {
+        let all = lock(&self.all);
+        let Some(s) = all.get(&address) else { return false };
+        // SAFETY: a plain query of a fence that lives as long as `self`.
+        let met = s.followed && !s.fell && unsafe { s.fence.GetCompletedValue() } >= value;
+        if met {
+            self.met.fetch_add(1, Relaxed);
+        }
+        met
     }
 
     fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
@@ -870,10 +898,11 @@ impl Signals {
     fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!(
-            "{} words between the queues: {} waits, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
+            "{} words between the queues: {} waits and {} left out as met, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
              writes of less than was there, {} words whose memory was gone",
             lock(&self.all).len(),
             n(&self.waits),
+            n(&self.met),
             n(&self.writes),
             n(&self.told),
             n(&self.strange),

@@ -114,6 +114,83 @@ impl Module {
             return false;
         }
 
+        // (`POLKA_FOLD_MESH_REPORT=1`, a measurement: how much of the program is the same in every round, and where it stands.)
+        if std::env::var("POLKA_FOLD_MESH_REPORT").is_ok_and(|v| v.trim() == "1") {
+            let mut same: HashSet<u32> = HashSet::new();
+            loop {
+                let before = same.len();
+                for b in (0..old_n).filter(|&b| reached[b]) {
+                    for &i in &self.blocks[b].body {
+                        if same.contains(&i) || tid_insts.contains(&i) || i == counts_inst || !matches!(self.lean_class(&effects, i), Effect::Pure | Effect::Reads) {
+                            continue;
+                        }
+                        let mut all = true;
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(d) = v {
+                                all &= same.contains(&d);
+                            }
+                        });
+                        if all {
+                            same.insert(i);
+                        }
+                    }
+                }
+                if same.len() == before {
+                    break;
+                }
+            }
+            let reads = |i: &u32| self.lean_class(&effects, *i) == Effect::Reads;
+            // Blocks every thread comes through in every round: without them no end can be reached.
+            let always: Vec<usize> = (0..old_n)
+                .filter(|&b| reached[b])
+                .filter(|&b| {
+                    if b == 0 {
+                        return true;
+                    }
+                    let mut seen = vec![false; old_n];
+                    let mut stack = vec![0usize];
+                    seen[0] = true;
+                    let mut ends = false;
+                    while let Some(at) = stack.pop() {
+                        if matches!(self.blocks[at].term, Some(Term::Ret)) {
+                            ends = true;
+                            break;
+                        }
+                        for &next in successors(self.blocks[at].term).iter() {
+                            if next != b && !seen[next] {
+                                seen[next] = true;
+                                stack.push(next);
+                            }
+                        }
+                    }
+                    !ends
+                })
+                .collect();
+            let sure: Vec<u32> = always.iter().flat_map(|&b| self.blocks[b].body.iter().copied()).collect();
+            eprintln!(
+                "FOLDSURE blocks={} all={} reads={} same={} same_reads={}",
+                always.len(),
+                sure.len(),
+                sure.iter().filter(|i| reads(i)).count(),
+                sure.iter().filter(|i| same.contains(i)).count(),
+                sure.iter().filter(|i| same.contains(i) && reads(i)).count(),
+            );
+            let everywhere: Vec<u32> = (0..old_n).filter(|&b| reached[b]).flat_map(|b| self.blocks[b].body.iter().copied()).collect();
+            let first = &self.blocks[0].body;
+            eprintln!(
+                "FOLD rounds={passes} blocks={} all={} reads={} same={} same_reads={} first={} first_reads={} first_same={} first_same_reads={}",
+                reached.iter().filter(|r| **r).count(),
+                everywhere.len(),
+                everywhere.iter().filter(|i| reads(i)).count(),
+                everywhere.iter().filter(|i| same.contains(i)).count(),
+                everywhere.iter().filter(|i| same.contains(i) && reads(i)).count(),
+                first.len(),
+                first.iter().filter(|i| reads(i)).count(),
+                first.iter().filter(|i| same.contains(i)).count(),
+                first.iter().filter(|i| same.contains(i) && reads(i)).count(),
+            );
+        }
+
         // --- All preconditions verified. Perform exact SSA/CFG transform. ---
         // 1. Move original block 0's body/term out and allocate `old_entry`.
         let old_body = std::mem::take(&mut self.blocks[0].body);

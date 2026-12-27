@@ -156,6 +156,12 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     })
 }
 
+/// Programs in which the two halves of a console wave go by one answer where they load for themselves what a branch asks and wait for each other
+/// behind it (`emit::with_agreed_branches`): the shadow mask builders, which go through the list of lights. The title's processor writes one of two
+/// such lists while the card may still read the other, and a half that found another number there than its other half left that waiting for good.
+const AGREED: [u64; 5] =
+    [0x0a5e_cfee_6b79_e13b, 0x12b0_005a_30bc_18a9, 0x2889_c213_28c6_9e58, 0x888a_f37a_584a_cf98, 0xbc76_c37f_9fa3_672b];
+
 /// Runs `f` with what a program names at fixed places of its tables in the root signature, or with all of it behind the tables' lists: the
 /// renderer serves both.
 fn bound<R>(rooted: bool, f: impl FnOnce() -> R) -> R {
@@ -171,7 +177,7 @@ pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
     };
     let translated = |quad: bool, rooted: bool| {
         let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-        guarded(|| bound(rooted, made).map_err(|e| e.to_string()))
+        emit::with_agreed_branches(AGREED.contains(&hash), || guarded(|| bound(rooted, made).map_err(|e| e.to_string())))
     };
     let whole = |stage| -> Result<Made, Missing> {
         let made = || -> Result<Made, String> {

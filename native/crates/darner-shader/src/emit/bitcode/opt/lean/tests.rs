@@ -418,3 +418,197 @@ fn normalized_codes_by_a_reciprocal_are_one_ulp_off_at_most() {
         }
     }
 }
+
+/// A mesh program of 128 threads that write a vertex each: on the point (0, 0, 0, `w`) where `hidden` says so, else on a place of the thread's own.
+fn hiding(hidden: impl Fn(&mut Shader, usize, V) -> V, w: impl Fn(u8) -> f32) -> Shader {
+    mesh(|s, b, thread| {
+        let h = hidden(s, b, thread);
+        let (void, f32t) = (s.t.void, s.t.f32);
+        let own = s.m.cast(b, Cast::UiToFp, thread, f32t);
+        for col in 0..4u8 {
+            let k = s.m.f32(if col == 3 { w(col).to_bits() } else { 0 });
+            let v = s.m.select(b, h, k, own);
+            let (id, row, c) = (s.m.i32(0), s.m.i32(0), s.m.i8(col));
+            s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[id, row, c, v, thread]);
+        }
+    })
+}
+
+/// A dword of the group's own, read from a buffer at `at`.
+fn read_at(s: &mut Shader, b: usize, at: V) -> V {
+    let view = s.root_srv_handle(0);
+    let (i32t, res_ret) = (s.t.i32, s.t.res_ret);
+    let (undef, mask, four) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+    let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[view, at, undef, mask, four]);
+    let x = s.m.extract(b, r, 0);
+    s.m.cast(b, Cast::Bitcast, x, i32t)
+}
+
+/// Whether the bit of the group in a buffer is set: the same in every thread.
+fn of_the_group(s: &mut Shader, b: usize, _: V) -> V {
+    let (i32t, z) = (s.t.i32, s.m.i32(0));
+    let g = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[z]);
+    let word = read_at(s, b, g);
+    let one = s.m.i32(1);
+    let bit = s.m.bin(b, Bin::And, word, one);
+    s.m.cmp(b, pred::NE, bit, z)
+}
+
+/// The blocks reached from the entry without the one that says the counts, and that block.
+fn before_the_counts(m: &Module) -> (Vec<usize>, usize) {
+    let says = (0..m.blocks.len()).find(|&b| m.blocks[b].body.iter().any(|&i| m.lean_code(i) == Some(168))).expect("the counts are said");
+    let (mut seen, mut stack) = (vec![0usize], vec![0usize]);
+    while let Some(b) = stack.pop() {
+        let next = match m.blocks[b].term {
+            Some(Term::Br(s)) => vec![s],
+            Some(Term::CondBr(_, t, f)) => vec![t, f],
+            _ => Vec::new(),
+        };
+        for s in next {
+            if s != says && !seen.contains(&s) {
+                seen.push(s);
+                stack.push(s);
+            }
+        }
+    }
+    (seen, says)
+}
+
+#[test]
+fn a_group_of_a_hidden_instance_says_no_counts_and_writes_nothing() {
+    let mut s = hiding(of_the_group, |_| 1.0);
+    assert!(s.m.lean_fold_mesh(4, s.t.i32));
+    assert!(s.m.lean_mesh_hidden(0));
+    let m = &s.m;
+    let (before, says) = before_the_counts(m);
+    assert_ne!(says, 0, "the counts are said behind the question");
+    assert!(before.iter().any(|&b| matches!(m.blocks[b].term, Some(Term::Ret))), "a hidden group ends there");
+    for &b in &before {
+        for &i in &m.blocks[b].body {
+            assert!(!matches!(m.lean_code(i), Some(168 | 169 | 171)), "nothing is written before the counts are said");
+            assert!(!matches!(m.lean_code(i), Some(96)) || b == 0, "the thread is not asked for its number again");
+        }
+    }
+    // The question is asked once beforehand: one more read than the program had.
+    let reads = |m: &Module| m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| m.lean_code(i) == Some(139)).count();
+    assert_eq!(reads(m), 2);
+    let mut plain = hiding(of_the_group, |_| 1.0);
+    assert!(plain.m.lean_fold_mesh(4, plain.t.i32));
+    assert_eq!(reads(&plain.m), 1);
+}
+
+#[test]
+fn a_group_whose_threads_could_answer_differently_stays() {
+    type Hidden = fn(&mut Shader, usize, V) -> V;
+    let cases: [(&str, Hidden, fn(u8) -> f32); 3] = [
+        ("the thread's own bit", |s, b, t| {
+            let (z, one) = (s.m.i32(0), s.m.i32(1));
+            let bit = s.m.bin(b, Bin::And, t, one);
+            s.m.cmp(b, pred::NE, bit, z)
+        }, |_| 1.0),
+        ("a read at the thread's place", |s, b, t| {
+            let (z, word) = (s.m.i32(0), read_at(s, b, t));
+            s.m.cmp(b, pred::NE, word, z)
+        }, |_| 1.0),
+        ("no question at all", |s, _, _| s.m.bool(false), |_| 1.0),
+    ];
+    for (what, hidden, w) in cases {
+        let mut s = hiding(hidden, w);
+        assert!(s.m.lean_fold_mesh(4, s.t.i32), "{what}");
+        let was = s.m.write();
+        assert!(!s.m.lean_mesh_hidden(0), "{what}");
+        assert_eq!(s.m.write(), was, "{what}: nothing changed");
+    }
+    // Another output than the position: nothing is known of it.
+    let mut s = hiding(of_the_group, |_| 1.0);
+    assert!(s.m.lean_fold_mesh(4, s.t.i32));
+    let was = s.m.write();
+    assert!(!s.m.lean_mesh_hidden(1));
+    assert_eq!(s.m.write(), was);
+}
+
+/// The question's word is the group's on one way and the thread's on the other (as the game's programs have it: one cluster a group, or
+/// several): asked beforehand only on the group's way.
+#[test]
+fn a_question_that_is_the_groups_on_one_way_is_asked_on_that_way() {
+    let mut s = Shader::new(false);
+    s.threads = Some([128, 1, 1]);
+    s.mesh = Some(Mesh { max_vertices: 128, max_primitives: 128, topology: 2 });
+    let b = s.entry;
+    let (void, i32t, f32t) = (s.t.void, s.t.i32, s.t.f32);
+    let n = s.m.i32(128);
+    s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[n, n]);
+    let thread = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let z = s.m.i32(0);
+    let g = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[z]);
+    let several = read_at(&mut s, b, z);
+    let several = s.m.cmp(b, pred::NE, several, z);
+    let (many, one, join) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+    s.m.terminate(b, Term::CondBr(several, many, one));
+    let own = s.m.bin(many, Bin::Add, g, thread);
+    s.m.terminate(many, Term::Br(join));
+    s.m.terminate(one, Term::Br(join));
+    let at = s.m.phi(join, i32t);
+    s.m.set_phi(at, vec![(own, many), (g, one)]);
+    let word = read_at(&mut s, join, at);
+    let h = s.m.cmp(join, pred::NE, word, z);
+    let place = s.m.cast(join, Cast::UiToFp, thread, f32t);
+    for col in 0..4u8 {
+        let k = s.m.f32(if col == 3 { 1.0f32.to_bits() } else { 0 });
+        let v = s.m.select(join, h, k, place);
+        let (id, row, c) = (s.m.i32(0), s.m.i32(0), s.m.i8(col));
+        s.op(join, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[id, row, c, v, thread]);
+    }
+    s.op(join, "emitIndices", Attr::NoUnwind, void, 169, &[thread, z, z, z]);
+    s.m.terminate(join, Term::Ret);
+    assert!(s.m.lean_fold_mesh(4, s.t.i32));
+    assert!(s.m.lean_mesh_hidden(0));
+    let m = &s.m;
+    let (before, says) = before_the_counts(m);
+    // On the way of several, the group is drawn as ever: the counts are said without the question's read.
+    let asks: Vec<usize> = before.iter().copied().filter(|&b| b != 0 && m.blocks[b].body.iter().any(|&i| m.lean_code(i) == Some(139))).collect();
+    assert_eq!(asks.len(), 2, "which way and the question: a read each beforehand");
+    let ways = before.iter().filter(|&&b| matches!(m.blocks[b].term, Some(Term::CondBr(..)))).count();
+    assert_eq!(ways, 2, "which way, and hidden or not");
+    assert!(before.iter().any(|&b| matches!(m.blocks[b].term, Some(Term::Br(s)) if s == says) && !asks.contains(&b) && b != 0));
+}
+
+#[test]
+fn hidden_vertices_on_three_points_stay() {
+    // (The point differs with the column asked: here the fourth constant is the same, so two programs that differ in one more point.)
+    let mut s = Shader::new(false);
+    s.threads = Some([128, 1, 1]);
+    s.mesh = Some(Mesh { max_vertices: 128, max_primitives: 128, topology: 2 });
+    let b = s.entry;
+    let (void, i32t, f32t) = (s.t.void, s.t.i32, s.t.f32);
+    let n = s.m.i32(128);
+    s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[n, n]);
+    let thread = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let h = of_the_group(&mut s, b, thread);
+    let z = s.m.i32(0);
+    let odd = s.m.cmp(b, pred::NE, thread, z);
+    let (first, second, third, join) = (s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block());
+    let fork = s.m.new_block();
+    s.m.terminate(b, Term::CondBr(odd, first, fork));
+    let two = s.m.i32(2);
+    let even = s.m.cmp(fork, pred::EQ, thread, two);
+    s.m.terminate(fork, Term::CondBr(even, second, third));
+    let place = s.m.cast(first, Cast::UiToFp, thread, f32t);
+    let hid: Vec<V> = (0..4u8).map(|col| { let k = s.m.f32(if col == 3 { 1.0f32.to_bits() } else { 0 }); s.m.select(first, h, k, place) }).collect();
+    for at in [first, second, third] {
+        s.m.terminate(at, Term::Br(join));
+    }
+    for col in 0..4u8 {
+        let (a, c) = (s.m.f32(0), s.m.f32(if col == 0 { 2.0f32.to_bits() } else { 0 }));
+        let v = s.m.phi(join, f32t);
+        s.m.set_phi(v, vec![(hid[col as usize], first), (a, second), (c, third)]);
+        let (id, row, cc) = (s.m.i32(0), s.m.i32(0), s.m.i8(col));
+        s.op(join, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[id, row, cc, v, thread]);
+    }
+    s.op(join, "emitIndices", Attr::NoUnwind, void, 169, &[thread, z, z, z]);
+    s.m.terminate(join, Term::Ret);
+    assert!(s.m.lean_fold_mesh(4, s.t.i32));
+    let was = s.m.write();
+    assert!(!s.m.lean_mesh_hidden(0));
+    assert_eq!(s.m.write(), was);
+}

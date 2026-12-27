@@ -981,6 +981,14 @@ impl Shader {
         let alone = mesh.topology == 2 && self.lds_dwords == 0 && self.lds.is_none() && self.wave_size.is_none_or(|w| w == 32);
         if super::lower::host_uses_wave32() && alone && self.m.lean_fold_mesh(threads / 32, self.t.i32) {
             self.threads = Some([32, 1, 1]);
+            // Programs that give the position and at most two things more (the shadows' and the depth's): theirs are the groups of hidden
+            // instances (12-27, a frame of the drive: 14,004 of the sun's 27,403 groups, with nothing left of them behind the clipper).
+            if super::polka::MESH_HIDDEN.on()
+                && self.outputs.len() <= 3
+                && let Some(position) = self.outputs.iter().position(|o| o.kind == 3)
+            {
+                self.m.lean_mesh_hidden(position as u32);
+            }
         }
     }
 

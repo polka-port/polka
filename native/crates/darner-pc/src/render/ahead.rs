@@ -606,6 +606,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&at);
     }
 
+    /// How many of the pipelines a PC drew with are the same to the card once what a pipeline does not use is left out of its description.
+    /// `HUSTLER_TEST_KEPT`: the folder with a run's list.
+    #[test]
+    #[ignore = "a measurement: needs the list a run of the game kept"]
+    fn how_many_drawn_pipelines_are_alike() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let of_run = std::path::PathBuf::from(std::env::var("HUSTLER_TEST_KEPT").expect("the folder of a run's kept pipelines"));
+        let have = std::fs::read(of_run.join(FILE)).expect("the list of a run");
+        let said = Said::of(&have);
+        let unused = |p: &Pipeline, steps: usize| {
+            let mut p = p.clone();
+            let mesh = p.mesh.is_some();
+            let Some(g) = p.graphics.as_mut() else { return p };
+            // 1: what only a vertex program's pipeline reads.
+            if mesh {
+                g.inputs.clear();
+                g.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            }
+            // 2: blend states of targets there are not, and parts of them that are switched off.
+            if steps >= 2 {
+                let used = g.targets.NumRenderTargets.min(8) as usize;
+                if !g.blend.IndependentBlendEnable.as_bool() {
+                    g.blend.RenderTarget = [g.blend.RenderTarget[0]; 8];
+                }
+                for (i, t) in g.blend.RenderTarget.iter_mut().enumerate() {
+                    if i >= used {
+                        *t = Default::default();
+                        continue;
+                    }
+                    if !t.BlendEnable.as_bool() {
+                        (t.SrcBlend, t.DestBlend, t.BlendOp) = Default::default();
+                        (t.SrcBlendAlpha, t.DestBlendAlpha, t.BlendOpAlpha) = Default::default();
+                    }
+                    if !t.LogicOpEnable.as_bool() {
+                        t.LogicOp = Default::default();
+                    }
+                }
+                g.blend.IndependentBlendEnable = true.into();
+                for f in &mut g.targets.RTFormats[used..] {
+                    *f = Default::default();
+                }
+            }
+            // 3: a stencil or depth test that is switched off.
+            if steps >= 3 {
+                if !g.depth.StencilEnable.as_bool() {
+                    (g.depth.FrontFace, g.depth.BackFace) = Default::default();
+                    (g.depth.StencilReadMask, g.depth.StencilWriteMask) = (0, 0);
+                }
+                if !g.depth.DepthEnable.as_bool() {
+                    (g.depth.DepthFunc, g.depth.DepthWriteMask) = Default::default();
+                }
+            }
+            // 4: the depth bias, which a list can set by itself.
+            if steps >= 4 {
+                (g.rasterizer.DepthBias, g.rasterizer.DepthBiasClamp, g.rasterizer.SlopeScaledDepthBias) = (0, 0.0, 0.0);
+            }
+            // 5: everything but the programs.
+            if steps >= 5 {
+                p.graphics = Some(created::plain());
+            }
+            p
+        };
+        let kinds: [(&str, fn(&Pipeline) -> bool); 3] = [("compute", |p| p.compute.is_some()), ("mesh", |p| p.mesh.is_some()), ("vertex", |p| p.vertex.is_some())];
+        println!("{} pipelines drawn with; different ones left by what is left out of the description:", said.met.len());
+        for (name, is) in kinds {
+            let of: Vec<&Wanted> = said.met.iter().map(|m| &m.0).filter(|w| is(&w.0)).collect();
+            let left = |steps: usize| of.iter().map(|(p, quad)| key(&unused(p, steps), *quad)).collect::<HashSet<_>>().len();
+            println!(
+                "  {name}: {} as they are; {} without a vertex layout no mesh program reads; {} without blend states that are off; {} without tests that are off; {} without the depth bias; {} by their programs alone",
+                of.len(),
+                left(1),
+                left(2),
+                left(3),
+                left(4),
+                left(5)
+            );
+        }
+    }
+
     #[test]
     fn every_pipeline_of_the_list_that_comes_along_can_be_read() {
         assert!(SEED.starts_with(SEED_TAG));

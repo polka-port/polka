@@ -166,6 +166,8 @@ pub(crate) struct Tex {
     pub(crate) asked: Shape,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    /// The pages of the engine's pool it lies on, and when it was used last ([`super::rest`]).
+    pub(super) turns: super::rest::Turns,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -450,6 +452,10 @@ pub(crate) struct Textures {
     /// The frame in which it did not come to that. (Held by whoever makes room.)
     in_vain: Mutex<Option<u64>>,
     frame: AtomicU64,
+    /// Which of the engine's pool rest.
+    pub(super) rest: super::rest::Books,
+    /// Is told the numbers of textures that were taken from their objects because they rest: whoever shows one waits for the next.
+    rests: OnceLock<Box<dyn Fn(&HashSet<u32>) + Send + Sync>>,
     /// Is told the objects of textures just made.
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
@@ -504,6 +510,8 @@ impl Textures {
             room: OnceLock::new(),
             in_vain: Mutex::default(),
             frame: AtomicU64::new(0),
+            rest: super::rest::Books::default(),
+            rests: OnceLock::new(),
             born: OnceLock::new(),
             left: OnceLock::new(),
             ahead: Ahead::default(),
@@ -511,6 +519,11 @@ impl Textures {
     }
 
     /// Who is told the object of each texture that is made, on the thread that needed it. (Once.)
+    /// Who is told of textures that went because they rest ([`Self::let_rest`]). (Once.)
+    pub(crate) fn on_rest(&self, tell: Box<dyn Fn(&HashSet<u32>) + Send + Sync>) {
+        let _ = self.rests.set(tell);
+    }
+
     pub(crate) fn on_birth(&self, tell: Box<dyn Fn(usize) + Send + Sync>) {
         let _ = self.born.set(tell);
     }
@@ -630,7 +643,7 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, asked: title, laid: 0 })
+        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, asked: title, laid: 0, turns: Default::default() })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -671,7 +684,12 @@ impl Textures {
     /// the same one at the same time, the one that is there first stays.
     pub(crate) fn of(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let shape = Shape::of(words);
-        let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
+        // (Noted while the books are open: whoever takes one that rests looks once more when nobody has them.)
+        let there = |all: &Map<usize, Arc<Tex>>| {
+            let t = all.get(&object).filter(|t| t.fits(&shape))?;
+            t.turns.written(self.rest.now());
+            Some(t.clone())
+        };
         let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
         if known.is_some() {
             return known;
@@ -682,6 +700,9 @@ impl Textures {
         match made {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
+                t.turns = super::rest::Turns::of(self.rest.pages(object, words));
+                t.turns.written(self.rest.now());
+                self.rest.made(object, t.bytes);
                 let t = Arc::new(t);
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
@@ -720,6 +741,7 @@ impl Textures {
 
     /// The engine made an object for a texture the card writes, whose memory begins at `address`.
     pub(crate) fn made_at(&self, address: u64, object: usize) {
+        self.rest.made_at(address, object);
         if address != 0 {
             self.targets.write().unwrap_or_else(|e| e.into_inner()).insert(address, object);
         }
@@ -742,6 +764,7 @@ impl Textures {
                 }
             }
         }
+        self.rest.gone(object);
         if let Some(id) = self.get(object).map(|t| t.id) {
             self.released(object, id);
         }
@@ -855,7 +878,48 @@ impl Textures {
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+        let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
+        let t = all.get(&object)?;
+        t.turns.used(self.rest.now());
+        Some(t.clone())
+    }
+
+    /// What is in `t` from now on is new: shaders, a copy or a draw write it next.
+    pub(crate) fn is_written(&self, t: &Tex) {
+        t.turns.written(self.rest.now());
+    }
+
+    /// The card's memory is short: textures of the engine's pool go whose turn is long over ([`super::rest`]), some at a time. Whatever is done with
+    /// one next makes it anew, as the first time. (From Tequila's native `render/textures.rs`, its pull request 135, GPL-3.0-or-later.)
+    pub(crate) fn let_rest(&self, left: super::rest::Left) {
+        if !self.rest.is_due() {
+            return;
+        }
+        let all: Vec<(usize, Arc<Tex>)> = {
+            let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
+            all.iter().filter(|(_, t)| t.in_place.is_none() && !t.turns.pages().is_empty()).map(|(&o, t)| (o, t.clone())).collect()
+        };
+        let these = self.rest.look(all.iter().map(|(o, t)| (*o, &t.turns, t.bytes)), if left == super::rest::Left::Enough && super::rest::always() { super::rest::Left::Short } else { left });
+        if these.is_empty() {
+            return;
+        }
+        let mut went = Vec::new();
+        {
+            let mut books = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            for n in these {
+                let (object, t) = &all[n];
+                // (Somebody may have come for it meanwhile.)
+                if books.get(object).is_some_and(|b| b.id == t.id) && self.rest.still(&t.turns) {
+                    went.extend(books.remove(object));
+                    self.rest.went(*object, t.bytes);
+                }
+            }
+        }
+        drop(all);
+        if let Some(tell) = self.rests.get() {
+            tell(&went.iter().map(|t| t.id).collect());
+        }
+        went.into_iter().for_each(|t| self.retire(t));
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.
@@ -924,7 +988,7 @@ impl Textures {
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
-             reads, for which {} copies carried {} MiB ({} put off by a frame); {}",
+             reads, for which {} copies carried {} MiB ({} put off by a frame); {}; {}",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -937,7 +1001,8 @@ impl Textures {
             c.rows.load(Relaxed),
             c.row_bytes.load(Relaxed) >> 20,
             c.rows_later.load(Relaxed),
-            self.ahead.line()
+            self.ahead.line(),
+            self.rest.line()
         )
     }
 }

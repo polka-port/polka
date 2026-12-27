@@ -19,6 +19,9 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
 mod ahead;
+mod alternate;
+mod rest;
+pub(crate) use rest::tracks as rest_tracks;
 mod awake;
 mod beside;
 pub mod bindings;

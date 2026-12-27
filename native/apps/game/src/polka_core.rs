@@ -14,7 +14,7 @@ use std::process::{Command, ExitCode};
 
 const TITLE: &str = "game_scarlett_master.exe";
 /// What has to stand in `bin` beside this program.
-const NEEDED: [&str; 3] = ["darner_native.dll", "darner-native.exe", "make-pack.exe"];
+const NEEDED: [&str; 3] = ["polka_native.dll", "polka-native.exe", "make-pack.exe"];
 
 struct Places {
     here: PathBuf,
@@ -142,7 +142,7 @@ fn pack(places: &Places, game: &Path) -> Result<(), String> {
 }
 
 /// Changes whenever the programs in the pack do: a pack made for another value is made anew.
-const PACK: &str = "1.1.8";
+const PACK: &str = "1.1.9";
 
 /// The game's Windows program, from the player's own copy (nothing happens if it is up to date).
 fn program(places: &Places, game: &Path) -> Result<PathBuf, String> {
@@ -155,7 +155,7 @@ fn program(places: &Places, game: &Path) -> Result<PathBuf, String> {
         std::fs::create_dir_all(places.bin.join("D3D12")).and_then(|()| std::fs::copy(&given, &ours)).map_err(|e| format!("{} could not be copied: {e}", given.display()))?;
     }
     let program = places.bin.join("darner.exe");
-    let mut make = Command::new(places.bin.join("darner-native.exe"));
+    let mut make = Command::new(places.bin.join("polka-native.exe"));
     make.arg("pc-program").arg(game.join(TITLE)).arg(&program).arg("Polka");
     tool(make, "making the game's Windows program")?;
     Ok(program)

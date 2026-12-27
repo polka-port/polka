@@ -113,7 +113,8 @@ pub(crate) enum Asked {
 /// What there is to show of a handle just now.
 pub(crate) enum Seen {
     /// This (`None`: the texture has no such view). `coming`: what the view is meant for is still on its way.
-    Here { what: Option<FileTexture>, coming: bool },
+    /// `written`: up to which write of the title's it has what lies in memory of the title's own ([`Files::asked`]; 0 for all others).
+    Here { what: Option<FileTexture>, coming: bool, written: u32 },
     /// Nothing yet, but the card is about to have it.
     Coming,
     Nothing,
@@ -354,8 +355,11 @@ struct Plain {
     /// The [`sum`] of what it was made from the last time, and another one that was seen in its memory since.
     sum: Option<u64>,
     seen: Option<u64>,
-    /// It was written while the one before was on its way.
-    again: bool,
+    /// How often what lies there was wanted: when the title wrote it, mostly. How many of those we had heard of before its memory was read the last
+    /// time, and how many before what is shown was read. (From Tequila's native `render/files.rs`, its pull request 138, GPL-3.0-or-later.)
+    asked: u32,
+    read: u32,
+    there: u32,
     /// The object it belonged to is gone: what lies in the memory now may be anything.
     left: bool,
     /// No slot has shown it since this frame.
@@ -1013,7 +1017,7 @@ impl Files {
             Some(&handle) => handle,
             None => {
                 let mut r = Record::new(key, Some(layout), Kind::Whole);
-                r.own = Some(Plain { address, sum: None, seen: None, again: false, left: true, alone: None });
+                r.own = Some(Plain { address, sum: None, seen: None, asked: 0, read: 0, there: 0, left: true, alone: None });
                 let handle = books.insert(r)?;
                 books.plain.insert((address, key), handle);
                 handle
@@ -1033,24 +1037,46 @@ impl Files {
         self.books().plain.get(&(address, tiles::key(desc))).copied()
     }
 
-    /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is.
+    /// What lies in the title's memory now is on its way to the card: at once, or with the one that is, or behind it if that was read before.
     fn read_again(&self, handle: u64, r: &mut Record) {
-        let (Some(p), Some(layout)) = (&mut r.own, &r.layout) else { return };
-        p.again = r.flying > 0;
-        if p.again {
-            return;
+        let Some(p) = &mut r.own else { return };
+        p.asked = p.asked.wrapping_add(1);
+        if r.flying == 0 {
+            self.fetch(handle, r);
         }
+    }
+
+    /// A thread reads the title's memory next. (What the game loads may be hundreds of textures, and work that is done only once waits for this one:
+    /// it goes before all of them.)
+    fn fetch(&self, handle: u64, r: &mut Record) {
+        let (Some(p), Some(layout)) = (&r.own, &r.layout) else { return };
         r.flying = 1;
         let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
         let mut loads = lock(&self.loads.0);
-        if r.hurried { loads.push_front(load) } else { loads.push_back(load) }
+        if r.hurried {
+            loads.push_front(load);
+        } else {
+            let behind = loads.iter().take_while(|l| matches!(l.bytes, Bytes::At(_))).count();
+            loads.insert(behind, load);
+        }
         drop(loads);
         self.loads.1.notify_one();
+    }
+
+    /// How often the title has written what lies in memory of its own (`None`: it is none of those). Whoever comes now needs one whose `written`
+    /// ([`Seen::Here`]) is as much.
+    pub(super) fn asked(&self, handle: u64) -> Option<u32> {
+        self.books().get(handle)?.own.as_ref().map(|p| p.asked)
     }
 
     /// Lays out what lies in the title's memory, if it is not what is shown already.
     fn load_plain(&self, l: &Load, address: u64) {
         self.counts.plain.fetch_add(1, Relaxed);
+        // (Noted before a byte is read: what is written from now on may be missing.)
+        match self.books().get(l.handle).and_then(|r| r.own.as_mut()) {
+            Some(p) => p.read = p.asked,
+            None => return,
+        }
         with_copy(address, l.layout.size as usize, |copy| {
             let new = {
                 let mut books = self.books();
@@ -1186,13 +1212,16 @@ impl Files {
             }
             books.get(handle).map_or(Vec::new(), |r| {
                 r.flying -= 1;
-                r.hurried &= r.flying > 0 || !r.changes.is_empty() || r.own.as_ref().is_some_and(|p| p.again);
+                r.hurried &= r.flying > 0 || !r.changes.is_empty() || r.own.as_ref().is_some_and(|p| p.asked != p.read);
                 r.came = r.came.wrapping_add(1);
                 if tex.is_some() {
                     r.shown = tex.cloned();
                 }
-                if r.own.as_ref().is_some_and(|p| p.again) {
-                    self.read_again(handle, r);
+                if let Some(p) = &mut r.own {
+                    p.there = p.read;
+                    if p.asked != p.read {
+                        self.fetch(handle, r);
+                    }
                 }
                 // (A slot whose handle never had anything keeps what it showed before.)
                 if r.shown.is_some() || r.own.is_some() { r.asks() } else { Vec::new() }
@@ -1305,6 +1334,10 @@ impl Files {
         let (beside, _) = self.card.memory_beside();
         let mut books = self.books();
         let kept = books.store.kept_bytes;
+        // (What nobody shows is no reason to stream less.)
+        if let Some((budget, used)) = budget {
+            crate::system::pool_size::card(used.saturating_sub(spare + kept), budget.saturating_sub(reserve(budget)));
+        }
         let most = budget.map_or(UNTOLD, |(budget, used)| {
             let others = used.saturating_sub(spare + kept);
             budget.saturating_sub(reserve(budget)).saturating_sub(others).saturating_sub(beside)
@@ -1340,18 +1373,18 @@ impl Files {
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming) = {
+        let (tex, coming, written) = {
             let mut books = self.books();
             match books.get(handle) {
                 Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t)),
+                    Some(t) => (t.clone(), r.coming(words, t), r.own.as_ref().map_or(0, |p| p.there)),
                     None if r.flying > 0 => return Seen::Coming,
                     None => return Seen::Nothing,
                 },
                 None => return Seen::Nothing,
             }
         };
-        Seen::Here { what: shown(&tex, words), coming }
+        Seen::Here { what: shown(&tex, words), coming, written }
     }
 
     /// What the books say of the textures a slot shows, for the log.
@@ -1360,7 +1393,7 @@ impl Files {
         let of = books.all.iter().filter_map(|(_, r)| r.as_deref()).filter_map(|r| r.slots.get(&slot).map(|s| (r, s.0)));
         let all: Vec<String> = of
             .map(|(r, turn)| {
-                let own = r.own.as_ref().map(|p| format!(", the title's own at {:#x} (again: {}, left: {})", p.address, p.again, p.left));
+                let own = r.own.as_ref().map(|p| format!(", the title's own at {:#x} (writes told of, read, shown: {:?}, left: {})", p.address, [p.asked, p.read, p.there], p.left));
                 let shown = r.shown.as_ref().map(|t| t.held);
                 let (what, open) = (&r.key[2..10], r.changes.iter().map(|c| (c.first, c.open, c.issued)).collect::<Vec<_>>());
                 format!("turn {turn}, {what:?} shown from {shown:?}, {} on their way, {} came, changes {open:?}{}", r.flying, r.came, own.unwrap_or_default())
@@ -1371,13 +1404,12 @@ impl Files {
 
     /// What a handle shows with these words right now, for work that is about to read it: one that is on its way is waited for.
     pub(crate) fn now(&self, handle: u64, words: Option<&[u32; 10]>, limit: Duration) -> Option<FileTexture> {
-        let mut first = None;
+        let mut asked = None;
         let mut ready = || {
             let mut books = self.books();
             let Some(r) = books.get(handle) else { return true };
-            let first = *first.get_or_insert(r.came);
-            // (One the title writes faster than it is brought: the next may have been read before the last write, the one behind it was not.)
-            let enough = r.own.is_some() && r.came.wrapping_sub(first) >= 2;
+            // (One the title writes faster than it is brought: what was written before we came is enough.)
+            let enough = r.own.as_ref().is_some_and(|p| p.there.wrapping_sub(*asked.get_or_insert(p.asked)) as i32 >= 0);
             enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t))
         };
         if !ready() {
@@ -1409,6 +1441,8 @@ impl Files {
     }
 
     pub(crate) fn frame(&self) {
+        self.card.begins();
+        crate::system::pool_frame();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut gone = Vec::new();
         {
@@ -1634,6 +1668,8 @@ impl Files {
 
     pub(super) fn level_image(&self, handle: u64, level: u32) -> Option<CpuImage> {
         self.counts.images.fetch_add(1, Relaxed);
+        // (What makes it finer may be held for a later frame: not what somebody waits for.)
+        self.hurry(handle);
         self.wait(LOOK, || self.books().get(handle).is_none_or(|r| r.flying == 0));
         let (tex, layout) = {
             let mut books = self.books();

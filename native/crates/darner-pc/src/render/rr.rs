@@ -682,6 +682,9 @@ pub(super) fn refused() {
 // ---- The shape it takes ---------------------------------------------------------------------------------------------------------------------
 
 const PROGRAM: &[u8] = include_bytes!("../../shaders/guides.dxil");
+static FUSE_GLASS: super::switched::Switch =
+    super::switched::Switch::for_trying("POLKA_FUSE_GLASS", "the guides for Ray Reconstruction and what glass adds to them are made in one dispatch");
+const FUSED: &[u8] = include_bytes!("../../shaders/guides_glass.dxil");
 const WORDS: usize = 36;
 const READS: u32 = 14;
 const WRITES: u32 = 8;
@@ -758,6 +761,7 @@ pub(super) fn mask_format(mask: &Tex, render: [u32; 2]) -> Option<DXGI_FORMAT> {
 #[derive(Default)]
 struct Made {
     pass: Option<Pass>,
+    fused: Option<Result<Pass, String>>,
     guides: Option<([u32; 2], Guides)>,
     /// The depth the mirrored rays began at, as large as the guides.
     reflector: Option<ID3D12Resource>,
@@ -928,8 +932,50 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     let words = words(render, &found.view, far.is_some(), flags, with.scale, before);
     let turned = || guides.all().chain(Some(&with.picture.resource).filter(|_| in_place));
     turned().for_each(|g| turn(list, g, Is::Home, Is::Written));
-    pass.run_some(device, list, &words, &reads, &writes, render.map(|s| s.div_ceil(8)));
-    if let (Some(pane), Some(reflector)) = (&found.glass, &all.reflector) {
+    let groups = render.map(|s| s.div_ceil(8));
+    // Glass only reads the diffuse guide of its own pixel. The fused shader rounds that
+    // value through half, keeps the original motion calculation and writes the final guides.
+    let fused = if FUSE_GLASS.on()
+        && let (Some(pane), Some(reflector)) = (&found.glass, &all.reflector)
+    {
+        let extra = [
+            Some((&pane.layer.resource, DXGI_FORMAT_R32G32_UINT)),
+            Some((&pane.far.resource, DXGI_FORMAT_R16G16_FLOAT)),
+            pane.whose.as_ref().map(|w| (&w.resource, DXGI_FORMAT_R32_UINT)),
+        ];
+        let alias = extra.iter().flatten().any(|(r, _)| writes.iter().any(|(w, _)| *w == Some(*r)));
+        if !alias && let Ok(combined) = all.fused.get_or_insert_with(|| {
+            let made = Pass::new(device, FUSED, WORDS as u32 + 3, READS + 3, WRITES + 1);
+            match &made {
+                Ok(_) => tracing::info!("Ray Reconstruction: combined glass and surface guides"),
+                Err(e) => tracing::warn!("Ray Reconstruction: keeping separate glass pass: {e}"),
+            }
+            made
+        }) {
+            let [w, h] = size(&pane.far);
+            let mut params = [0; WORDS + 3];
+            params[..WORDS].copy_from_slice(&words);
+            params[WORDS..].copy_from_slice(&[w, h, pane.whose.is_some().into()]);
+            let mut inputs = [None; READS as usize + 3];
+            inputs[..reads.len()].copy_from_slice(&reads);
+            inputs[reads.len()..].copy_from_slice(&extra);
+            let mut outputs = [(Some(reflector), glass::DEPTH); WRITES as usize + 1];
+            outputs[..writes.len()].copy_from_slice(&writes);
+            turn(list, reflector, Is::Home, Is::Written);
+            combined.run_some(device, list, &params, &inputs, &outputs, groups);
+            turn(list, reflector, Is::Written, Is::Home);
+            has("glass");
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !fused {
+        pass.run_some(device, list, &words, &reads, &writes, groups);
+    }
+    if !fused && let (Some(pane), Some(reflector)) = (&found.glass, &all.reflector) {
         // (They are read again where glass stands.)
         guides.surfaces.iter().for_each(|g| turn(list, g, Is::Written, Is::Written));
         turn(list, reflector, Is::Home, Is::Written);
