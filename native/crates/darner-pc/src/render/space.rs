@@ -51,6 +51,7 @@ use super::cvv;
 use super::files;
 use super::mapper::{Mapper, Row};
 use super::slow::{self, On};
+use super::switched::Switch;
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::system::pieces;
@@ -351,6 +352,58 @@ pub(crate) struct Counts {
 unsafe impl Send for Space {}
 // SAFETY: as above.
 unsafe impl Sync for Space {}
+
+/// The holes between the process's addresses that hold one of the two heaps of the frames' data and not both are taken while those are made
+/// ([`Space::in_a_row`]). With `POLKA_SURE_ROW=0`, one start in six or so runs out of tries, and the card reads all of the frames' data out of ordinary
+/// memory for the whole run: some 2 ms a frame.
+static SURE_ROW: Switch = Switch::new("POLKA_SURE_ROW", "the frames' data comes to lie in the card's memory at every start");
+
+/// Addresses kept from everybody for as long as this lives.
+struct Taken(Vec<usize>);
+
+impl Taken {
+    /// Leaves one place where `whole` goes next, and what is smaller than `part` a place in front of it. Windows gives everybody the first hole that is
+    /// large enough, and other threads and the driver map some megabytes all the time: they came to lie between our two heaps at most tries.
+    fn around(whole: u64, part: u64) -> Taken {
+        /// The holes for the others, of half a `part` each, and as many pieces that keep them apart.
+        const HOLES: usize = 8;
+        // SAFETY: plain reservations, given back here or in `drop`.
+        let reserve = |bytes: u64| unsafe { VirtualAlloc(None, bytes as usize, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        let comb: Vec<usize> = (0..2 * HOLES).map(|_| reserve(part / 2 & !(GRANULE - 1))).filter(|at| *at != 0).collect();
+        let room = Taken(vec![reserve(whole)]);
+        let mut taken = Taken(Vec::new());
+        // What would hold one of the two, in front of the room for both.
+        while room.0[0] != 0 && taken.0.len() < 4096 {
+            let at = reserve(part);
+            if at == 0 {
+                break;
+            }
+            if at > room.0[0] {
+                drop(Taken(vec![at]));
+                break;
+            }
+            taken.0.push(at);
+        }
+        let (mut holes, mut apart) = (Taken(Vec::new()), true);
+        for at in comb {
+            if apart { taken.0.push(at) } else { holes.0.push(at) }
+            apart = !apart;
+        }
+        drop((holes, room));
+        taken
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        for at in self.0.iter().filter(|at| **at != 0) {
+            // SAFETY: reservations of ours, whole.
+            if let Err(e) = unsafe { VirtualFree(*at as *mut _, 0, MEM_RELEASE) } {
+                tracing::warn!("PC renderer: a hole between addresses could not be given back: {e}");
+            }
+        }
+    }
+}
 
 pub(super) fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
@@ -1544,13 +1597,17 @@ impl Space {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
             let mut others = Vec::new();
             while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
+                // (Stays until both are mapped.)
+                let _taken = SURE_ROW.on().then(|| Taken::around(card + own, card.min(own)));
                 let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
                 if b.cpu == a.cpu + card as usize {
+                    tracing::info!("PC renderer: the frames' data: the card's memory and ordinary memory lie in a row at try {}", others.len() + 1);
                     return Ok(vec![(card, a), (own, b)]);
                 }
                 others.push((a, b));
             }
         }
+        tracing::warn!("PC renderer: the frames' data lies in ordinary memory alone, which the card reads slowly: no two heaps came to lie in a row");
         Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])
     }
 
