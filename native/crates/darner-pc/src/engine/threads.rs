@@ -1,4 +1,4 @@
-//! More recording threads than the title's build has: eight, or what
+//! More recording threads than the title's build has: six to eight by the processor, or what
 //! `DARNER_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
@@ -309,11 +309,11 @@ mod tests {
 
     #[test]
     fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
+        // Up to 16T (4C/8T, 6C/12T, 6P+8E bound, 8C/16T) -> 6 recording threads; 32T -> 8.
         assert_eq!(default_workers(8, 8), Some(6));
         assert_eq!(default_workers(8, 12), Some(6));
-        assert_eq!(default_workers(8, 14), Some(7));
-        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 14), Some(6));
+        assert_eq!(default_workers(8, 16), Some(6));
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
 
@@ -841,8 +841,9 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Default recording-thread count when `DARNER_SUBRENDER_WORKERS` is unset.
 ///
-/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
-/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
+/// `6` with up to 16 effective title/frame logical processors, else half of them, `8` at
+/// the most. On a Ryzen 7 7800X3D (8C/16T) with an RTX 5070 Ti, VIrage's city_60s ran at 43.2
+/// frames a second with 6 and 40.0 with 8 (5 and 7 were close to 6). It avoids oversubscribing
 /// 6 physical cores with 8 recording threads alongside 6 deferred-list
 /// translators and trims added-slot thunk/setter-replay work from 3 threads
 /// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
@@ -850,6 +851,9 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     if most <= BUILT {
         return None;
+    }
+    if logical_frame_threads <= 16 {
+        return Some(BUILT + 1);
     }
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
 }
