@@ -15,6 +15,9 @@ def contents(native, launcher):
     files = {
         "Polka.exe": launcher / "polka-launcher.exe",
         "polka-core.exe": native / "polka-core.exe",
+        "Test-HUD.cmd": ROOT / "scripts/Test-HUD.cmd",
+        "Test-Shadows.cmd": ROOT / "scripts/Test-Shadows.cmd",
+        "Test-Both.cmd": ROOT / "scripts/Test-Both.cmd",
         "bin/polka-native.exe": native / "polka-native.exe",
         "bin/polka_native.dll": native / "polka_native.dll",
         "bin/make-pack.exe": native / "make-pack.exe",
@@ -34,6 +37,8 @@ def contents(native, launcher):
         if source.is_symlink() or not source.is_file():
             raise ValueError(f"Missing or linked input {name}")
         data = source.read_bytes()
+        if name.endswith(".cmd"):
+            data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
         if not data or (name.endswith((".exe", ".dll")) and not data.startswith(b"MZ")):
             raise ValueError(f"Invalid input {name}")
         items["Polka/" + name] = data

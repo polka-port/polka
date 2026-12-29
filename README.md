@@ -47,6 +47,24 @@ pages of the launcher. Settings, saves and caches go to `%APPDATA%\app.polka.lau
 (Settings, Launcher, Folders). The active profile keeps achievements alongside its save data.
 On upgrade Polka imports missing progress and pins from the old Darner directory. Keep the old files until you verify your progress.
 
+When switching folders, check **Settings → Launcher → Folders → Polka core**. Select the `polka-core.exe` that came with this copy.
+Version 1.2.1 rebuilds the local shader pack on first use. Let it finish.
+
+If Resizable BAR is enabled and shader preparation or Play reports missing CPU-visible VRAM on NVIDIA,
+try **Settings → Advanced → Memory → NVIDIA CPU-visible VRAM (NVAPI)**. Leave it at default if you can already start the game.
+
+### Experimental HUD and shadow options
+
+Close the launcher completely before opening one of these files. Each option lasts for that launch.
+Open `Polka.exe` normally to return to your usual settings.
+
+- `Test-HUD.cmd` draws the separate HUD at 2560×1440 when that is your output resolution. Try this if the compass changes size or the map disappears.
+  Fine lines may look different. The 3D render resolution stays the same.
+- `Test-Shadows.cmd` keeps active contact shadow data longer when memory allows. This can use more VRAM.
+- `Test-Both.cmd` enables both options.
+
+If the problem persists, include a short video of the same scene with and without the option, plus the launcher log for each run.
+
 What is in the release:
 
 ```
@@ -81,7 +99,7 @@ The first makes `polka_native.dll`, `polka-native.exe`, `polka-core.exe` and `ma
 makes the launcher (`polka-launcher.exe`, which the release calls `Polka.exe`).
 
 Run `python scripts/package.py --out <folder-outside-the-repository>` from the project root to build the Windows ZIP.
-Only the listed programs, README and licence notices enter the archive. The tool checks the contents again after writing.
+Only the listed programs, the three experimental launch scripts, README and licence notices enter the archive. The tool checks the contents again after writing.
 The game generates local files on first use. Distribute only the original ZIP.
 
 ## Developer overrides
