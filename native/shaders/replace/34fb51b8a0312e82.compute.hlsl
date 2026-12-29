@@ -108,12 +108,33 @@ float3 position_at(View v, int2 at, float device)
 // What `around` looks at, once for the whole group: its pixels and three more on every side.
 #define WX 14
 #define WY 10
-groupshared float g_far[WX * WY];          // how far away; below 0: no light there
+// One group spans four rows of eight pixels. With 24 words between
+// rows all 32 addresses of a fixed tap have distinct low five bits.
+// This holds for the three interleaved colour words too. Only shared
+// memory is padded. The footprint fetched from the texture is unchanged.
+#ifdef LIGHT_PITCH
+#define PITCH 24
+#else
+#define PITCH WX
+#endif
+groupshared float g_far[PITCH * WY];          // how far away; below 0: no light there
 // First the light of this frame there, then the light from before around where these pixels were: as the title holds it
 // (9 bits a colour and one exponent), that is without loss in half floats.
 #define OX 16
 #define OY 13
-groupshared uint g_light[WX * WY * 3];
+groupshared uint g_light[PITCH * WY * 3];
+
+// The previous frame reuses this space. When padded, put the pairs of
+// halves in separate planes, 2 * 24 * 13 words within 3 * 24 * 10.
+#ifdef LIGHT_PITCH
+#define OLD_PITCH PITCH
+#define PAIR_STRIDE 1
+#define PAIR_OFFSET (PITCH * OY)
+#else
+#define OLD_PITCH OX
+#define PAIR_STRIDE 2
+#define PAIR_OFFSET 1
+#endif
 uint2  to_half(float3 c) { return uint2(f32tof16(c.x) | (f32tof16(c.y) << 16u), f32tof16(c.z)); }
 float3 from_half(uint2 h)  { return float3(f16tof32(h.x), f16tof32(h.x >> 16u), f16tof32(h.y)); }
 
@@ -139,14 +160,14 @@ void around(View v, int2 pixel, int2 local, float3 light, float3 position, float
 {
     mean   = light;
     spread = 0.0f;
-    const int mid = (local.y + 3) * WX + local.x + 3;
+    const int mid = (local.y + 3) * PITCH + local.x + 3;
     const float3 row = row_of(v, pixel.y);
     const float column = column_of(v, pixel.x);
     const int e = min(2, most.x - pixel.x), w = min(2, pixel.x), s = min(2, most.y - pixel.y), n = min(2, pixel.y);
     float3 sideE = place(v, row, column_of(v, pixel.x + e), abs(g_far[mid + e])) - position;
     float3 sideW = place(v, row, column_of(v, pixel.x - w), abs(g_far[mid - w])) - position;
-    float3 sideS = place(v, row_of(v, pixel.y + s), column, abs(g_far[mid + s * WX])) - position;
-    float3 sideN = place(v, row_of(v, pixel.y - n), column, abs(g_far[mid - n * WX])) - position;
+    float3 sideS = place(v, row_of(v, pixel.y + s), column, abs(g_far[mid + s * PITCH])) - position;
+    float3 sideN = place(v, row_of(v, pixel.y - n), column, abs(g_far[mid - n * PITCH])) - position;
     float3 a = select(dot(sideE, sideE) < dot(sideW, sideW), sideE, -sideW);
     float3 b = select(dot(sideS, sideS) < dot(sideN, sideN), sideS, -sideN);
     float3 face = cross(a, b);
@@ -166,7 +187,7 @@ void around(View v, int2 pixel, int2 local, float3 light, float3 position, float
             [unroll]
             for (int x = -3; x <= 3; ++x)
             {
-                const int k = mid + y * WX + x;
+                const int k = mid + y * PITCH + x;
                 const float far = g_far[k];
                 const float weight = weight_of(v, rowY, pixel.x + x, far, position, face, depth);
                 if ((weight > 0.0f) & (far > 0.0f) & ((x | y) != 0))
@@ -206,13 +227,13 @@ void around(View v, int2 pixel, int2 local, float3 light, float3 position, float
                 const float3 c  = prevDiffTex.Load(int3(low + int2(p), 0)).xyz;
                 const float3 c2 = prevDiffTex.Load(int3(low + int2(p2), 0)).xyz;
                 const uint2 h = to_half(c), h2 = to_half(c2);
-                const uint o = (p.y * OX + p.x) * 2u, o2 = (p2.y * OX + p2.x) * 2u;
+                const uint o = (p.y * OLD_PITCH + p.x) * PAIR_STRIDE, o2 = (p2.y * OLD_PITCH + p2.x) * PAIR_STRIDE;
                 g_light[o] = h.x;
-                g_light[o + 1u] = h.y;
+                g_light[o + PAIR_OFFSET] = h.y;
                 if (k2 < count)
                 {
                     g_light[o2] = h2.x;
-                    g_light[o2 + 1u] = h2.y;
+                    g_light[o2 + PAIR_OFFSET] = h2.y;
                 }
             }
             GroupMemoryBarrier();
@@ -223,7 +244,7 @@ void around(View v, int2 pixel, int2 local, float3 light, float3 position, float
             float3 oldSum = settled;
             float3 oldSquares = settled * settled;
             float oldMass = 1.0f;
-            const int at = (before.y - low.y) * OX + before.x - low.x;
+            const int at = (before.y - low.y) * OLD_PITCH + before.x - low.x;
             [loop]
             for (int y = -3; y <= 3; ++y)
             {
@@ -234,7 +255,7 @@ void around(View v, int2 pixel, int2 local, float3 light, float3 position, float
                 {
                     // Every second place: -3, -1, 1, 3 in the odd rows, -2, 0, 2 in the others, the pixel's own left out.
                     const int x = i * 2 - 2 - odd;
-                    const float far = g_far[mid + y * WX + min(x, 3)];
+                    const float far = g_far[mid + y * PITCH + min(x, 3)];
                     const float weight = weight_of(v, rowY, pixel.x + x, far, position, face, depth);
                     const int2 then = before + int2(x, y);
                     if ((weight > 0.0f) & (far > 0.0f) & (x <= 3) & ((x | y) != 0) & all(then >= 0) & all(then <= most))
@@ -245,8 +266,8 @@ void around(View v, int2 pixel, int2 local, float3 light, float3 position, float
                         [branch]
                         if (ready)
                         {
-                            const int o = (at + y * OX + x) * 2;
-                            value = from_half(uint2(g_light[o], g_light[o + 1]));
+                            const int o = (at + y * OLD_PITCH + x) * PAIR_STRIDE;
+                            value = from_half(uint2(g_light[o], g_light[o + PAIR_OFFSET]));
                         }
                         else
                             value = prevDiffTex.Load(int3(then, 0)).xyz;
@@ -387,10 +408,15 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gidx : 
             if (k < WX * WY)
             {
                 const uint3 light = asuint(values[j] * expCur.x);
-                g_far[k] = select(dark, -far, far);
-                g_light[k * 3u]      = light.x;
-                g_light[k * 3u + 1u] = light.y;
-                g_light[k * 3u + 2u] = light.z;
+#ifdef LIGHT_PITCH
+                const uint dest = (k / WX) * PITCH + k % WX;
+#else
+                const uint dest = k;
+#endif
+                g_far[dest] = select(dark, -far, far);
+                g_light[dest * 3u]      = light.x;
+                g_light[dest * 3u + 1u] = light.y;
+                g_light[dest * 3u + 2u] = light.z;
             }
         }
         GroupMemoryBarrierWithGroupSync();

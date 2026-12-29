@@ -1,0 +1,12 @@
+# alone: the program has no other form.
+# From J-BOX (gitlab.com/j-group9013850/J-BOX, GPL-3.0-or-later): its .tsrvs, .cbvs, .srvs and .tuavs lists in this port's form.
+user 6 shifts
+constants 128 1 8
+raw 128 1 0 16
+view 0 1 1 2
+view 1 1 2 130
+view 2 1 3 130
+view 3 1 5 2
+view 4 1 4 2
+unordered 0 1 6 2
+unordered 1 1 7 2

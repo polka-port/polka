@@ -25,7 +25,18 @@ pub struct Definition {
     default_detail: Option<&'static str>,
     advanced: bool,
     launch_only: bool,
+    restart_required: bool,
     in_profiles: bool,
+}
+
+/// The launcher's child is polka-core. It translates LARP_* to DARNER_* for the renderer.
+/// Keep the launcher contract while using the renderer's catalog. POLKA_* goes through unchanged.
+pub(crate) fn core_env(key: &str) -> Option<String> {
+    let name = SETTINGS.iter().find(|def| def.key == key)?.env?;
+    Some(match name.strip_prefix("DARNER_") {
+        Some(suffix) => format!("LARP_{suffix}"),
+        None => name.into(),
+    })
 }
 
 fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
@@ -42,6 +53,7 @@ pub fn definitions() -> Vec<Definition> {
             default_detail: def.target.layer_default(),
             advanced: def.page == Page::Untested,
             launch_only: def.at_launch(),
+            restart_required: matches!(def.when, title::When::Start(_)),
             in_profiles: def.in_profiles(),
         })
         .collect()
@@ -228,7 +240,7 @@ pub(crate) fn valid_choice(def: &title::Setting, value: &str) -> bool {
     value == DEFAULT || def.choices.iter().any(|choice| choice.text == value)
 }
 
-fn rewrite(text: &str, changes: &Values) -> Result<String> {
+pub(crate) fn rewrite(text: &str, changes: &Values) -> Result<String> {
     let defs: HashMap<_, _> = launcher_settings().map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
@@ -301,10 +313,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch()
-            || explicit_defaults.contains(key)
-            || def.is_default_value(value)
-        {
+        } else if !def.at_launch() && (explicit_defaults.contains(key) || def.is_default_value(value)) {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
@@ -313,7 +322,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Controller, "controller"), (Page::Untested, "untested")] {
+    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
         let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
@@ -355,7 +364,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
 
 /// Whether profiles carry the setting of this key: see `Setting::in_profiles`.
 pub(crate) fn in_profiles(key: &str) -> bool {
-    SETTINGS.iter().find(|def| def.key == key).is_none_or(|def| def.in_profiles())
+    !key.starts_with("controller_") && SETTINGS.iter().find(|def| def.key == key).is_none_or(|def| def.in_profiles())
 }
 
 pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
@@ -426,7 +435,8 @@ mod tests {
     fn the_window_is_told_which_settings_profiles_carry() {
         let told = serde_json::to_value(definitions()).unwrap();
         let of = |key: &str| told.as_array().unwrap().iter().find(|def| def["key"] == key).unwrap()["inProfiles"].clone();
-        assert_eq!((of("frame_rate"), of("controller_speaker"), of("controller_remap_cross")), (true.into(), false.into(), false.into()));
+        assert_eq!((of("frame_rate"), of("controller_speaker")), (true.into(), false.into()));
+        assert!(!in_profiles("controller_remap_cross"));
         for def in told.as_array().unwrap() {
             assert_eq!(def["inProfiles"], in_profiles(def["key"].as_str().unwrap()), "{}", def["key"]);
         }
@@ -761,7 +771,7 @@ mod tests {
         assert_eq!(loaded["water_quality"], "high");
         assert_eq!(loaded["frame_rate"], "30");
         assert_eq!(loaded, load(temp.path()).unwrap());
-        assert!(!updated.contains("resolution ="));
+        assert!(updated.contains("resolution = 1280x720 ; launch only"), "a different edit must not clear a native resolution");
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
     }

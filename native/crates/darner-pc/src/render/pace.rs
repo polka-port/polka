@@ -52,10 +52,19 @@ fn even_length(every: Duration, refresh: Option<Duration>, pictures: u32) -> Dur
     if (fit - every.as_secs_f64()).abs() < 0.03 * every.as_secs_f64() { every } else { Duration::from_secs_f64(fit) }
 }
 
+// In play the console's display code rounds 40 down to a 33,333 us tick and 30 to 50,000 us.
+// Correct only those observed pairs. Preserve films, loading screens and the idle cap.
+fn gameplay_length(asked: Duration, cap: Option<u32>, playing: bool) -> Duration {
+    if playing && matches!((cap, asked.as_micros()), (Some(40), 33_333) | (Some(30), 50_000)) {
+        return length(SIXTIETH, cap);
+    }
+    length(asked, cap)
+}
+
 /// [`length`], and [`even_length`] where the player asks for it.
 fn fitted(asked: Duration, cap: Option<u32>) -> Duration {
     static EVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let every = length(asked, cap);
+    let every = gameplay_length(asked, cap, !super::frames::in_a_menu());
     if !*EVEN.get_or_init(|| std::env::var("POLKA_EVEN_FRAMES").is_ok_and(|v| v.trim() == "1")) {
         return every;
     }
@@ -250,6 +259,19 @@ mod tests {
         // No generated pictures, or no screen that is known: as asked.
         assert_eq!(even_length(thirtieth, Some(Duration::from_micros(9961)), 1), thirtieth);
         assert_eq!(even_length(thirtieth, None, 2), thirtieth);
+    }
+
+    #[test]
+    fn gameplay_corrects_only_the_two_rounded_console_intervals() {
+        let us = |ask, cap, playing| gameplay_length(Duration::from_micros(ask), cap, playing).as_micros();
+        assert_eq!(us(33_333, Some(40), true), 25_000);
+        assert_eq!(us(50_000, Some(30), true), 33_333);
+        assert_eq!(us(33_333, Some(40), false), 33_333);
+        assert_eq!(us(50_000, Some(30), false), 50_000);
+        assert_eq!(us(33_333, Some(1000), true), 33_333);
+        assert_eq!(us(33_333, None, true), 33_333);
+        assert_eq!(us(16_667, Some(1000), true), 1000);
+        assert_eq!(us(33_333, Some(5), true), 200_000);
     }
 
     #[test]

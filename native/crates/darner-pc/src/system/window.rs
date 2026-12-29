@@ -368,6 +368,12 @@ pub(crate) fn lives(window: usize) -> bool {
     unsafe { IsWindow(window as HWND) != 0 }
 }
 
+/// The borderless window covers its monitor. An ordinary window can be
+/// dragged and resized continuously, so it keeps the original canvas policy.
+pub(crate) fn covering() -> bool {
+    WHOLE.load(Acquire)
+}
+
 /// How large it is inside its frame, while it is on the screen.
 pub(crate) fn inside() -> Option<[u32; 2]> {
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };

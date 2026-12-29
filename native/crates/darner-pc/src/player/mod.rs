@@ -136,7 +136,7 @@ fn has_a_save(data: &Path) -> bool {
 pub fn zip_logs() -> std::io::Result<PathBuf> {
     let data = shared()?;
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = of("DARNER_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("darner")));
+    let home = of("DARNER_HOME").or_else(darner_core::config::local_home);
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("logs")));
     let mut logs: Vec<_> = home.iter().map(|home| ("logs", home.join("logs"))).chain(beside.map(|at| ("logs-beside-the-game", at))).collect();
     let to = home.map_or_else(|| data.to_owned(), |home| home.join("logs"));

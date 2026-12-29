@@ -17,7 +17,7 @@ use crate::system::{self, Game};
 use crate::{achievements, advice, engine, impulse, mods, online, panels, player, render, rows, scale, scene, scripthook, session, settings, title, trainer, update_check};
 
 /// The release this build is of, for the log: a log says nothing else of which one a player has.
-pub(crate) const POLKA: &str = "1.1.8";
+pub(crate) const POLKA: &str = "1.2.0";
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
@@ -247,7 +247,7 @@ fn set_up() -> Result<Option<usize>, String> {
         render::install(base, &places)?;
         panels::install();
         advice::begins();
-        achievements::install(base);
+        achievements::install(base, &at.data);
         achievements::pause::install(base);
         update_check::start();
         // (Only with `DARNER_SCENE`: a test's.)
@@ -258,6 +258,7 @@ fn set_up() -> Result<Option<usize>, String> {
         scripthook::install(title::BUILD, base);
         trainer::install(base);
         impulse::install();
+        engine::finish(base, image.info());
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();

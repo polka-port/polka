@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+#[path = "mirror.rs"]
+pub(in crate::render) mod mirror;
+
 #[path = "gi.rs"]
 pub(super) mod gi;
 
@@ -15,6 +18,7 @@ const TARGET: u64 = 0x191e_caed_66ee_a3b1;
 const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sun.dxil"));
 static GPU: OnceLock<Result<World,String>> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
+static COVERAGE: AtomicBool = AtomicBool::new(false);
 static PROBE: AtomicBool = AtomicBool::new(false);
 static BOUNCE: AtomicBool = AtomicBool::new(false);
 static PLANNED: AtomicU64 = AtomicU64::new(0);
@@ -56,14 +60,15 @@ fn options() -> Option<(bool,bool)> {
         // (`POLKA_PT_VIEW=3`: the light one bounce brings.)
         PROBE.store(std::env::var("POLKA_PT_VIEW").is_ok_and(|v| v.trim() == "2"), Relaxed);
         BOUNCE.store(std::env::var("POLKA_PT_VIEW").is_ok_and(|v| v.trim() == "3"), Relaxed);
-        let (cut, view) = (on("POLKA_PT_CUT") && lane.trim() == "sun", on("POLKA_PT_VIEW") || PROBE.load(Relaxed) || BOUNCE.load(Relaxed));
+        COVERAGE.store(std::env::var("POLKA_PT_VIEW").is_ok_and(|v| v.trim()=="4"), Relaxed);
+        let (cut, view) = (on("POLKA_PT_CUT") && lane.trim() == "sun" && !COVERAGE.load(Relaxed), on("POLKA_PT_VIEW") || PROBE.load(Relaxed) || BOUNCE.load(Relaxed) || COVERAGE.load(Relaxed));
         tracing::info!("PT sun requested cut={cut} view={view}");
         Some((cut,view))
     })
 }
 
 pub(in crate::render) fn viewing() -> bool {
-    pt::requested() && options().is_some_and(|o| o.1)
+    pt::requested() && (options().is_some_and(|o| o.1) || mirror::debug()!=0)
 }
 
 const SIZE: u64 = 2560 * 1440 * 4;
@@ -74,22 +79,39 @@ struct World {
     root: ID3D12RootSignature,
     state: ID3D12PipelineState,
     buffer: ID3D12Resource,
+    queue: Option<gi::Queue>,
 }
 
 fn budget(extra: u64) -> Result<u64, String> {
-    let [used, room] = card::memory_used().ok_or("unknown budget")?;
+    let [used, room] = card::for_detail().ok_or("unknown budget")?;
     let need = RESERVE.checked_add(extra).ok_or("size overflow")?;
-    if card::short() || room.checked_sub(used).is_none_or(|free| free < need) {
-        return Err(format!("pressure used={used} budget={room} need={need} short={}", card::short()));
+    if card::detail_short() || room.checked_sub(used).is_none_or(|free| free < need) {
+        return Err(format!("pressure used={used} budget={room} need={need} short={}", card::detail_short()));
     }
     Ok(room - used)
 }
 
 fn prepare(device: &ID3D12Device) -> Result<World, String> {
+    if gi::queue_wanted() {
+        match allocate_world(device, true) {
+            Ok(world) => {
+                tracing::info!("PT GI: compacting readable hits for lighting, {} bytes", gi::QUEUE_BYTES);
+                return Ok(world);
+            }
+            Err(why) => tracing::warn!("PT GI: cannot queue hits, keeping one pass: {why}"),
+        }
+    }
+    allocate_world(device, false)
+}
+
+fn allocate_world(device: &ID3D12Device, queued: bool) -> Result<World, String> {
     if card::get().is_none_or(|c| c.device.as_raw() != device.as_raw()) {
         return Err("no matching renderer device".into());
     }
-    let size = if viewing() { SIZE } else { 65536 };
+    let size = if queued { gi::QUEUE_BYTES }
+        else if viewing() { SIZE + 65536 }
+        else if gi::enabled() && gi::reuse() { 65536 + 2 * 4 * SIZE }
+        else { 65536 };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: size, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
         SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -104,6 +126,7 @@ fn prepare(device: &ID3D12Device) -> Result<World, String> {
         let before = budget(bytes)?;
         let root: ID3D12RootSignature = device.CreateRootSignature(0, CODE).map_err(|e| format!("root {e}"))?;
         let state = raw::pipeline(device, &root, CODE)?;
+        let queue = if queued { Some(gi::Queue::new(device, &root)?) } else { None };
         let mut buffer: Option<ID3D12Resource> = None;
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             None, &mut buffer).map_err(|e| format!("world {e}"))?;
@@ -112,7 +135,7 @@ fn prepare(device: &ID3D12Device) -> Result<World, String> {
         buffer.SetName(windows::core::w!("PT sun debug 1440p")).map_err(|e| format!("name {e}"))?;
         let after = budget(0)?;
         tracing::info!("PT sun admitted allocation={bytes} reserve={RESERVE} freeBefore={before} freeAfter={after}");
-        Ok(World { device: device.clone(), root, state, buffer })
+        Ok(World { device: device.clone(), root, state, buffer, queue })
     }
 }
 
@@ -156,7 +179,7 @@ impl Recorder {
         if view { READY.store(false,Relaxed); }
         let planned = PLANNED.fetch_add(1,Relaxed) + 1;
         let result = if pipe != Pipe::Compute { Err("async queue") }
-            else if !rr::on() { Err("RR inactive") }
+            else if !rr::on() && !rr::cleaning() { Err("RR inactive") }
             else if super::tryout::on() { Err("shader trial active") }
             else { unsafe { self.sun_job(list,made,indirect,view,cut) } };
         if let Err(reason) = result { refuse(reason); }
@@ -177,7 +200,23 @@ impl Recorder {
         let scene = self.sun_scene.take().ok_or("no same-list sun producer")?;
         let r = self.shared();
         if scene.frame != r.space.frames() || scene.token != self.token { return Err("stale scene"); }
-        if !r.space.arena_whole() { return Err("the frames' data lies in two windows"); }
+        // Only the optional material views can consult the frame's indirect
+        // texture table at t7. Bind a real fallback buffer otherwise. Every
+        // live input to ordinary sun visibility is checked separately below.
+        let indirect_materials = view && (PROBE.load(Relaxed) || BOUNCE.load(Relaxed));
+        let table = if indirect_materials {
+            if !r.space.arena_whole() { return Err("PT material view needs a contiguous frame table"); }
+            r.space.va(r.space.arena_address())
+        } else {
+            if !r.space.arena_whole() {
+                static REPORTED: AtomicBool = AtomicBool::new(false);
+                if !REPORTED.swap(true, Relaxed) {
+                    tracing::info!("PT: split frame storage, using individually checked views");
+                }
+            }
+            r.nothing.va
+        };
+        if table == 0 { return Err("no PT table backing"); }
         let state = made.state().ok_or("title PSO")?;
         let root = made.signature.as_ref().ok_or("title root")?;
         if self.state != state.as_raw() as usize || self.sets[1].signature != root.as_raw() as usize {
@@ -199,6 +238,12 @@ impl Recorder {
                 let (a,len) = self.bytes_said(Pipe::Compute,1,entry).ok_or("sun input absent")?;
                 if a == 0 || len < min { return Err("short sun input"); }
                 if entry == 9 && a != scene.camera { return Err("different view"); }
+            }
+            if super::super::ntc::observing() {
+                match self.bytes_said(Pipe::Compute,0,8) {
+                    Some((address,len)) => super::super::ntc::observe(r,address,len),
+                    None => refuse("NTC survey missing ray records"),
+                }
             }
             static DUMPED: AtomicBool = AtomicBool::new(false);
             if PROBE.load(Relaxed) && r.space.frames() > 600 && !DUMPED.swap(true, Relaxed) {
@@ -262,12 +307,14 @@ impl Recorder {
             *short_at = None;
         }
         drop(short_at);
+        self.mark(0x5355_4e01, || "PT sun visibility".into());
         // SAFETY: same graphics list, heaps and indirect signature. No fallible
         // operation between the first private bind and exact title replay.
         unsafe {
             rays::barrier(list);
             list.SetComputeRootSignature(&gpu.root);
             list.SetPipelineState(&gpu.state);
+            list.SetComputeRootShaderResourceView(6,table);
             list.SetComputeRoot32BitConstants(0,8,words.as_ptr().cast(),0);
             list.SetComputeRootDescriptorTable(1,r.views.card(SYSTEM));
             list.SetComputeRootShaderResourceView(2,scene.va[0]);
@@ -280,9 +327,9 @@ impl Recorder {
                 rays::barrier(list);
             }
             // (4: the title's own pass ran first, so its answer is there to keep.)
-            list.SetComputeRoot32BitConstant(5,if PROBE.load(Relaxed) { 3 } else { u32::from(view) } | if cut { 0 } else { 4 } | if BOUNCE.load(Relaxed) { 8 } else { 0 },0);
+            list.SetComputeRoot32BitConstant(5,if PROBE.load(Relaxed) { 3 } else { u32::from(view) } | if cut { 0 } else { 4 } | if BOUNCE.load(Relaxed) { 8 } else { 0 } | if COVERAGE.load(Relaxed) { 16 } else { 0 },0);
             list.SetComputeRoot32BitConstant(5,near_radius(),1);
-            list.SetComputeRootShaderResourceView(6,r.space.va(r.space.arena_address()));
+            list.SetComputeRootShaderResourceView(6,table);
             list.ExecuteIndirect(&r.signatures[2],1,buffer,offset,None,0);
             rays::barrier(list);
             list.SetComputeRootSignature(root);

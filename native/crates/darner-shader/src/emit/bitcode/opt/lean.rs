@@ -69,7 +69,9 @@ use crate::emit::shader::{
 mod early;
 mod forms;
 mod guarded;
+mod hidden;
 mod mesh;
+mod rounds;
 #[cfg(test)]
 mod tests;
 
@@ -5235,6 +5237,20 @@ impl Module {
                     }
                     _ => {}
                 }
+                if bits == 32 && matches!(op, Bin::Shl | Bin::LShr | Bin::AShr)
+                    && let Some(n @ 1..=31) = kb
+                    && crate::emit::moon_pack::SHIFTS.load(std::sync::atomic::Ordering::Relaxed)
+                    && let Some((kind, base, value)) = self.lean_short_shift(op, a, n as u32)
+                {
+                    crate::emit::moon_pack::SHORTENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let k = self.i32(value);
+                    if kind == Bin::And && value == 0 {
+                        return Some(k);
+                    }
+                    self.insts[i as usize].op = Op::Bin(kind, base, k);
+                    *changed = true;
+                    return None;
+                }
                 if op == Bin::LShr
                     && let Some(kb) = kb.filter(|&n| n < u64::from(bits))
                     && let Some(&Op::Bin(Bin::Shl, x, left)) = self.lean_op_of(a)
@@ -5290,6 +5306,26 @@ impl Module {
                     self.insts[i as usize].op = Op::Bin(Bin::Add, x, kv);
                     *changed = true;
                     return None;
+                }
+                if bits == 32 && matches!(op, Bin::And | Bin::Or | Bin::Xor) {
+                    use crate::emit::moon_pack;
+                    use std::sync::atomic::Ordering::Relaxed;
+                    if moon_pack::MASKS.load(Relaxed)
+                        && let Some((base, kind, value)) = self.lean_mask_chain(op, a, b)
+                    {
+                        let joined = ka.is_none() && kb.is_none();
+                        moon_pack::FOLDED[usize::from(joined)].fetch_add(1, Relaxed);
+                        let k = self.i32(value);
+                        if kind == Bin::And && value == 0 {
+                            return Some(k);
+                        }
+                        if kind == Bin::And && value == u32::MAX {
+                            return Some(base);
+                        }
+                        self.insts[i as usize].op = Op::Bin(kind, base, k);
+                        *changed = true;
+                        return None;
+                    }
                 }
                 // Reassociate constant pairs: `(x op k1) op k2 -> x op (k1 op k2)`.
                 if matches!(op, Bin::And | Bin::Or | Bin::Xor) {
@@ -6369,6 +6405,86 @@ impl Module {
         let (f, args, _) = self.lean_raw_srv_load(i)?;
         // Handle, offset, mask and alignment must all match the dominating load.
         Some(Key::BufferRead(region, f, args.to_vec()))
+    }
+
+    // Both original shift counts must be in range. Never emit a shift by 32.
+    fn lean_short_shift(&self, op: Bin, a: V, n: u32) -> Option<(Bin, V, u32)> {
+        let &Op::Bin(inner, x, y) = self.lean_op_of(a)? else { return None };
+        if matches!(inner, Bin::Shl | Bin::LShr | Bin::AShr) {
+            let (32, first @ 1..=31) = self.lean_int_k(y)? else { return None };
+            let first = first as u32;
+            if inner == op {
+                let total = first + n;
+                if op == Bin::AShr {
+                    return Some((op, x, total.min(31)));
+                }
+                return Some(if total >= 32 { (Bin::And, x, 0) } else { (op, x, total) });
+            }
+            // Shifting back discards the fill bits even for a signed right shift.
+            if op == Bin::Shl && first == n {
+                return Some((Bin::And, x, u32::MAX << n));
+            }
+            return None;
+        }
+        let (base, k) = match (self.lean_int_k(x), self.lean_int_k(y)) {
+            (Some((32, k)), None) => (y, k as u32),
+            (None, Some((32, k))) => (x, k as u32),
+            _ => return None,
+        };
+        let kept = if op == Bin::Shl { u32::MAX >> n } else { u32::MAX << n };
+        match inner {
+            Bin::And if k & kept == kept => Some((op, base, n)),
+            Bin::And if k & kept == 0 => Some((Bin::And, base, 0)),
+            Bin::Or | Bin::Xor if k & kept == 0 => Some((op, base, n)),
+            _ => None,
+        }
+    }
+
+    // Each output bit depends only on the corresponding input bit. Its answers for zero
+    // and one tell us whether a single mask can replace both operations.
+    fn lean_mask_chain(&self, op: Bin, a: V, b: V) -> Option<(V, Bin, u32)> {
+        let split = |a, b| match (self.lean_int_k(a), self.lean_int_k(b)) {
+            (None, Some((32, k))) => Some((a, k as u32)),
+            (Some((32, k)), None) => Some((b, k as u32)),
+            _ => None,
+        };
+        let apply = |op, x: u32, k: u32| match op {
+            Bin::And => Some(x & k),
+            Bin::Or => Some(x | k),
+            Bin::Xor => Some(x ^ k),
+            _ => None,
+        };
+        let part = |v| {
+            let &Op::Bin(kind, l, r) = self.lean_op_of(v)? else { return None };
+            let (base, k) = split(l, r)?;
+            Some((base, kind, k))
+        };
+        let (base, zero, ones) = if let Some((inner, outer)) = split(a, b) {
+            let (base, kind, k) = part(inner)?;
+            if kind == op {
+                return None;
+            }
+            (base, apply(op, apply(kind, 0, k)?, outer)?, apply(op, apply(kind, u32::MAX, k)?, outer)?)
+        } else {
+            // Two fields of the same register joined again. Leave both producers alone
+            // for their other users. Dead code removal drops any that become unused.
+            let (base, left, l) = part(a)?;
+            let (other, right, r) = part(b)?;
+            if base != other || !matches!(base, V::Inst(_)) {
+                return None;
+            }
+            let at = |x| apply(op, apply(left, x, l)?, apply(right, x, r)?);
+            (base, at(0)?, at(u32::MAX)?)
+        };
+        if zero == 0 {
+            Some((base, Bin::And, ones))
+        } else if ones == u32::MAX {
+            Some((base, Bin::Or, zero))
+        } else if zero == !ones {
+            Some((base, Bin::Xor, zero))
+        } else {
+            None
+        }
     }
 
     fn lean_op_of(&self, v: V) -> Option<&Op> {

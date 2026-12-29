@@ -34,6 +34,8 @@ use crate::panels::Pane;
 use crate::system::{self, window};
 use crate::title::get;
 
+#[path = "screen_cadence.rs"]
+mod cadence;
 #[path = "screen_generated.rs"]
 mod generated;
 #[path = "screen_streamline.rs"]
@@ -50,6 +52,8 @@ const BUFFERS: u32 = 4;
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
+const TEXEL_TABLE: &[u8] = include_bytes!("../../shaders/screen_texel_table.dxil");
+const ABOVE_TABLE: &[u8] = include_bytes!("../../shaders/screen_above_table.dxil");
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 const ABOVE: &[u8] = include_bytes!("../../shaders/screen_above.dxil");
@@ -267,7 +271,7 @@ impl State {
         // (While it is put away, a window has no size: it keeps the one it had.)
         self.inside = window::inside().or(self.inside);
         let meant = canvas::meant_for(size);
-        let canvas = Canvas::of(meant, self.inside);
+        let canvas = Canvas::for_window(meant, self.inside, window::covering());
         let picture_is = size;
         let size = canvas.size;
         if !self.stage.is_open() {
@@ -291,6 +295,9 @@ impl State {
                     super::generate::afresh();
                 }
                 window::shows(meant);
+                if canvas.picture != meant {
+                    tracing::info!("PC renderer: resolving {}x{} to {}x{} in the window pass before present", picture_is[0], picture_is[1], size[0], size[1]);
+                }
                 let white = self.stage.opens(window, size, shown)?;
                 self.chain = Some((window, size, shown, white));
                 white
@@ -422,6 +429,10 @@ fn mapped(from: &ID3D12Resource) -> Result<Vec<u8>, String> {
 // The panels
 // ---------------------------------------------------------------------------
 
+/// (`POLKA_PANEL_CHECK`, a measurement: [`Sheet::of`]'s last answer.)
+pub(super) static SHEET_LAST: [std::sync::atomic::AtomicU64; 3] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
 /// Memory the processor writes a panel into and the card reads it from.
 struct Sheet {
     buffer: ID3D12Resource,
@@ -444,10 +455,13 @@ impl Sheet {
         if pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
             return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
         }
+        let mut written = false;
         let i = match all.iter().position(|s| Arc::ptr_eq(&s.has, pane)) {
             Some(i) => i,
             None => {
-                let texels = pane.texels.len();
+                written = true;
+                // (Four more: where the panel lies and how large it is, which the card reads there.)
+                let texels = pane.texels.len().checked_add(4).ok_or("panel too large")?;
                 let free = all.iter().position(|s| s.until <= done && s.texels >= texels);
                 let i = match free {
                     Some(i) => i,
@@ -455,16 +469,46 @@ impl Sheet {
                         // (One that is too small is of no use any more.)
                         all.retain(|s| s.until > done);
                         all.push(Sheet::new(device, texels, pane.clone())?);
+                        if std::env::var("POLKA_PANEL_CHECK").is_ok_and(|v| v.trim() == "1") {
+                            tracing::info!("panel check: a new sheet for {texels} texels, {} now, done {done}", all.len());
+                        }
                         all.len() - 1
                     }
                 };
                 // SAFETY: there is room for as many; nobody reads it now.
-                unsafe { std::ptr::copy_nonoverlapping(pane.texels.as_ptr(), all[i].at, texels) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping([pane.at[0], pane.at[1], pane.size[0], pane.size[1]].as_ptr(), all[i].at, 4);
+                    std::ptr::copy_nonoverlapping(pane.texels.as_ptr(), all[i].at.add(4), pane.texels.len());
+                }
                 all[i].has = pane.clone();
                 i
             }
         };
         all[i].until = u64::MAX;
+        // (`POLKA_PANEL_CHECK`, a measurement: which sheet the last panel lay in, where, and whether it was written for this picture.)
+        SHEET_LAST[0].store(i as u64, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: a plain question.
+        SHEET_LAST[1].store(unsafe { all[i].buffer.GetGPUVirtualAddress() }, std::sync::atomic::Ordering::Relaxed);
+        SHEET_LAST[2].store(u64::from(written), std::sync::atomic::Ordering::Relaxed);
+        // (`POLKA_PANEL_CHECK=1`, a measurement: whether the sheet still holds what the panel is, and which sheet of how many it is.)
+        if std::env::var("POLKA_PANEL_CHECK").is_ok_and(|v| v.trim() == "1") {
+            use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+            static SEEN: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+            // SAFETY: the sheet has room for as many, and nobody writes it now.
+            let there = unsafe { std::slice::from_raw_parts(all[i].at.add(4).cast_const(), pane.texels.len()) };
+            // (Every 61st: the processor reads this memory very slowly.)
+            let other = there.iter().zip(&pane.texels).step_by(61).filter(|(a, b)| a != b).count();
+            SEEN[0].fetch_add(1, Relaxed);
+            if other != 0 {
+                SEEN[1].fetch_add(1, Relaxed);
+            }
+            if SEEN[0].load(Relaxed) % 250 == 0 || (other != 0 && SEEN[2].fetch_add(1, Relaxed) < 40) {
+                tracing::info!(
+                    "panel check: {} looks, {} with other texels; now sheet {i} of {} ({} texels of room), pane {:?} at {:?}, {other} texels other, done {done}, untils {:?}",
+                    SEEN[0].load(Relaxed), SEEN[1].load(Relaxed), all.len(), all[i].texels, pane.size, pane.at, all.iter().map(|s| s.until).collect::<Vec<_>>()
+                );
+            }
+        }
         // SAFETY: a plain question.
         Ok(unsafe { all[i].buffer.GetGPUVirtualAddress() })
     }
@@ -472,11 +516,16 @@ impl Sheet {
     fn new(device: &ID3D12Device, texels: usize, has: Arc<Pane>) -> Result<Sheet, String> {
         // In the card's own memory, which the processor writes once for each panel: every picture on the screen has the panel drawn into it anew, four
         // of them a frame with generated ones, and from the PC's memory each texel came over the bus each time. (Darner's #1135.)
-        match Mapped::new(device, 4 * texels.max(1) as u64) {
-            Ok(m) => return Ok(Sheet { at: m.cpu as *mut u32, buffer: m.resource, texels, has, until: 0 }),
-            Err(why) => {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| tracing::warn!("the panels lie in the PC's memory: {why}"));
+        // The panels lie in the PC's memory since 2026-12-28: in the card's own the large panel of figures (1.5 MiB) came out as stripes in one frame
+        // of six, flight after flight, though the processor read back what it had written; in the PC's memory not once. `POLKA_PANEL_CARD=1` puts
+        // them into the card's again.
+        if std::env::var("POLKA_PANEL_CARD").is_ok_and(|v| v.trim() == "1") {
+            match Mapped::new(device, 4 * texels.max(1) as u64) {
+                Ok(m) => return Ok(Sheet { at: m.cpu as *mut u32, buffer: m.resource, texels, has, until: 0 }),
+                Err(why) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::warn!("the panels lie in the PC's memory: {why}"));
+                }
             }
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -667,7 +716,7 @@ impl Chain {
             size[0],
             size[1],
             format.0,
-            if chain.past_refresh() { ", not held by the screen's refresh" } else { "" }
+            if chain.past_refresh() { ", tearing available" } else { "" }
         );
         Ok(chain)
     }
@@ -714,7 +763,7 @@ impl Chain {
     }
 
     /// `paced`: a thread of ours sees to the time, and nobody waits here.
-    fn present(&self, paced: bool) -> windows::core::Result<()> {
+    fn present(&self, paced: bool) -> windows::core::Result<cadence::Call> {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
         // (Where the player wants presents held by the screen's refresh, none goes past it: with generated pictures our own thread keeps the
         // time and no present waits, but it must not tear either. It did, whatever the option said.)
@@ -724,8 +773,10 @@ impl Chain {
             (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (n, _) => (n, DXGI_PRESENT(0)),
         };
+        let called = Instant::now();
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
-        unsafe { self.swap.Present(interval, how) }.ok()
+        unsafe { self.swap.Present(interval, how) }.ok()?;
+        Ok(cadence::Call { called, interval, tearing: how == DXGI_PRESENT_ALLOW_TEARING, even, paced })
     }
 }
 
@@ -780,10 +831,75 @@ enum Kind {
     PaneAbove,
 }
 
+/// Keep the picture bounds with the list that draws it. A 4K frame was
+/// sometimes clipped at exactly 2560 by 1440, even on a 4K desktop. As
+/// with the panel dimensions, use memory that cannot change until the
+/// list retires. The combined picture, the two Streamline layers and the
+/// panels each have a different b0, even when recorded in a single list.
+struct WindowConstants {
+    _buffer: ID3D12Resource,
+    cpu: usize,
+    gpu: u64,
+}
+
+impl WindowConstants {
+    const ALIGN: usize = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as usize;
+    const STRIDE: usize = 4 * Self::ALIGN;
+
+    fn new(device: &ID3D12Device) -> Result<Self, String> {
+        let bytes = (Self::STRIDE * IN_THE_AIR) as u64;
+        let desc = super::space::buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let (mut r, mut p): (Option<ID3D12Resource>, _) = (None, std::ptr::null_mut());
+        // SAFETY: kept mapped for the entire lifetime of this pass.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r)
+                .map_err(err("the window's constants"))?;
+            let buffer = r.ok_or("no buffer for the window's constants")?;
+            buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut p)).map_err(err("mapping the window's constants"))?;
+            let gpu = buffer.GetGPUVirtualAddress();
+            if p.is_null() || gpu == 0 {
+                return Err("the window's constants have no address".into());
+            }
+            Ok(Self { _buffer: buffer, cpu: p as usize, gpu })
+        }
+    }
+
+    fn offset(n: u32, draw: Option<Draws>) -> Result<usize, String> {
+        if n as usize >= IN_THE_AIR {
+            return Err(format!("the window has no constants for list {n}"));
+        }
+        let index = match draw {
+            Some(Draws::Whole) => 0,
+            Some(Draws::Scene) => 1,
+            Some(Draws::Above) => 2,
+            None => 3,
+        };
+        Ok(n as usize * Self::STRIDE + index * Self::ALIGN)
+    }
+
+    /// # Safety
+    /// The last execution of this list has completed. Write each block
+    /// only once before submitting the list.
+    unsafe fn write(&mut self, n: u32, draw: Option<Draws>, words: &[u32]) -> Result<u64, String> {
+        let offset = Self::offset(n, draw)?;
+        if std::mem::size_of_val(words) > Self::ALIGN {
+            return Err("too many constants for the window".into());
+        }
+        // SAFETY: bounded by the checks above. The source is on the stack.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), (self.cpu + offset) as *mut u32, words.len()) };
+        Ok(self.gpu + offset as u64)
+    }
+}
+
 struct Pass {
+    constants: WindowConstants,
     signature: ID3D12RootSignature,
-    /// Two views for each list.
+    /// Two views for each window list.
     views: ID3D12DescriptorHeap,
+    /// Fixed shader registers t1 and t2 instead of selecting a picture by a pair of constants.
+    table: bool,
     /// The pipelines for each format of a window.
     made: Vec<((DXGI_FORMAT, Kind), ID3D12PipelineState)>,
     /// What the player wants of the picture.
@@ -792,10 +908,25 @@ struct Pass {
 
 impl Pass {
     fn new(device: &ID3D12Device) -> Result<Pass, String> {
+        let table = !std::env::var("POLKA_WINDOW_TABLE").is_ok_and(|v| v.trim() == "0");
+        Self::with_table(device, table)
+    }
+
+    fn with_table(device: &ID3D12Device, table: bool) -> Result<Pass, String> {
+        let pictures = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 2,
+            BaseShaderRegister: 1,
+            RegisterSpace: 0,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
         let parameters = [
             D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 18, ..Default::default() } },
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 { Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE, ..Default::default() },
+                },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
             // A panel's texels.
@@ -804,7 +935,15 @@ impl Pass {
                 Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1::default() },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &pictures },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
         ];
+        let parameters = if table { &parameters[..] } else { &parameters[..2] };
         let stretch = [D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -822,7 +961,7 @@ impl Pass {
                     pParameters: parameters.as_ptr(),
                     NumStaticSamplers: 1,
                     pStaticSamplers: stretch.as_ptr(),
-                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                    Flags: if table { D3D12_ROOT_SIGNATURE_FLAG_NONE } else { D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED },
                 },
             },
         };
@@ -839,12 +978,22 @@ impl Pass {
                 ..Default::default()
             };
             Ok(Pass {
+                constants: WindowConstants::new(device)?,
                 signature: device.CreateRootSignature(0, bytes).map_err(err("the present's root signature"))?,
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
+                table,
                 made: Vec::new(),
                 wanted: Wanted::now,
             })
         }
+    }
+
+    /// Air::open waits for the use of this pair of descriptors to finish before reusing the list.
+    fn pair_slot(n: u32) -> Result<u32, String> {
+        if n as usize >= IN_THE_AIR {
+            return Err(format!("the window has no views for list {n}"));
+        }
+        Ok(2 * n)
     }
 
     fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, kind: Kind) -> Result<ID3D12PipelineState, String> {
@@ -856,6 +1005,8 @@ impl Pass {
             pRootSignature: ManuallyDrop::new(Some(self.signature.clone())),
             VS: code(CORNER),
             PS: code(match kind {
+                Kind::Picture if self.table => TEXEL_TABLE,
+                Kind::Above if self.table => ABOVE_TABLE,
                 Kind::Picture => TEXEL,
                 Kind::Above => ABOVE,
                 Kind::Pane | Kind::PaneAbove => PANE,
@@ -888,11 +1039,10 @@ impl Pass {
         Ok(made)
     }
 
-    /// Lays a panel over what [`Self::draw`] has drawn (`above`: that was the interface alone); its texels are at `sheet` for the card. `white`: as
-    /// [`Laid::white`].
+    /// Lays a panel over what [`Self::draw`] has drawn (`above`: that was the interface alone); its texels are at `sheet` for the card.
     ///
     /// # Safety
-    /// The list [`Self::draw`] was called with last, still open; the sheet lives until it has run.
+    /// The open list `n` already has a whole picture. The sheet lives until the list has run.
     unsafe fn lay(
         &mut self,
         device: &ID3D12Device,
@@ -900,17 +1050,18 @@ impl Pass {
         format: DXGI_FORMAT,
         pane: &Pane,
         sheet: u64,
-        white: f32,
+        n: u32,
         above: bool,
     ) -> Result<(), String> {
         let pipeline = self.pipeline(device, format, if above { Kind::PaneAbove } else { Kind::Pane })?;
         let ([x, y], [width, height]) = (pane.at, pane.size);
-        let constants = [x, y, width, height, white.to_bits()];
+        // (Place and size are in the sheet: see the shader.)
+        let address = self.constants.gpu + WindowConstants::offset(n, None)? as u64;
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {
             list.SetPipelineState(&pipeline);
-            list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            list.SetGraphicsRootConstantBufferView(0, address);
             list.SetGraphicsRootShaderResourceView(1, sheet);
             list.RSSetScissorRects(&[room]);
             list.DrawInstanced(3, 1, 0, 0);
@@ -922,7 +1073,7 @@ impl Pass {
     /// list only of the same `laid`: it has two views for each.)
     ///
     /// # Safety
-    /// An open list; the pictures lie as the renderer leaves them (`layouts.rs`), and live until it has run.
+    /// A retired list opened again, at most once for each of the three draws. The pictures are in their home layouts and live until it has run.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw(
         &mut self,
@@ -940,13 +1091,15 @@ impl Pass {
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
         let pipeline = self.pipeline(device, format, if draws == Draws::Above { Kind::Above } else { Kind::Picture })?;
-        let slot = 2 * (n % IN_THE_AIR as u32);
+        let wanted = (self.wanted)();
+        let slot = Self::pair_slot(n)?;
+        let views = &self.views;
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
-            let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
+            let first = views.GetCPUDescriptorHandleForHeapStart().ptr;
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-            for (i, part) in [Some(&laid.under), laid.over.as_ref()].into_iter().enumerate() {
-                let Some(part) = part else { continue };
+            // Initialize both slots even when the interface is hidden.
+            for (i, part) in [&laid.under, laid.over.as_ref().unwrap_or(&laid.under)].into_iter().enumerate() {
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: part.format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -964,7 +1117,6 @@ impl Pass {
             if let Some(over) = laid.over.as_ref().filter(|_| draws != Draws::Scene) {
                 what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
             }
-            let wanted = (self.wanted)();
             let size = canvas.picture;
             let own = laid.over.as_ref().map_or(size, |over| {
                 let desc = over.texture.GetDesc();
@@ -981,10 +1133,20 @@ impl Pass {
             let constants =
                 [slot, slot + 1, what, laid.white.to_bits(), width, height, wanted.times().to_bits(), fit, radar, edge, left, top, by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), 0, laid.pinned[0].to_bits(), laid.pinned[1].to_bits()];
             // (The 0: two numbers together begin a new row of four in the shader's constants.)
-            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);
+            if self.table {
+                let first = views.GetGPUDescriptorHandleForHeapStart().ptr;
+                let at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: first + u64::from(slot) * step as u64 };
+                list.SetGraphicsRootDescriptorTable(2, at);
+            }
             list.SetPipelineState(&pipeline);
-            list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            let address = self.constants.write(n, Some(draws), &constants)?;
+            if draws == Draws::Whole {
+                // Every panel in the list uses this same white, including on the interface alone.
+                self.constants.write(n, None, &[0, 0, 0, 0, laid.white.to_bits()])?;
+            }
+            list.SetGraphicsRootConstantBufferView(0, address);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
             list.RSSetScissorRects(&[RECT { right: canvas.size[0] as i32, bottom: canvas.size[1] as i32, ..Default::default() }]);

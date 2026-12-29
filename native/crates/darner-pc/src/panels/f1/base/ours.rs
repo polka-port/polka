@@ -51,7 +51,6 @@ fn choice(row: &str, value: &str, of: &Setting) -> Option<Option<usize>> {
         let n = word.parse::<f64>().ok()?;
         of.choices.iter().position(|c| (c.value - n).abs() < 1e-6)
     };
-    // (An offset of nought is what the game has: the same as off.)
     switch.or_else(number).map(Some)
 }
 

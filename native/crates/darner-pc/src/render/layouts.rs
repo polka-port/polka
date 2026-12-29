@@ -19,6 +19,7 @@
 //! Changes and barriers with no work between them cost nothing, whatever they say: the driver puts them together (`borders_cost.rs`). So nothing
 //! here is left out for being the second in a row.
 use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -501,11 +502,15 @@ impl Tracker {
     fn turn(pending: &mut Pending, wait: &mut Scope, state: &mut State, range: Range, by: [u32; 2], to: impl Fn(usize) -> Layout) {
         let [mips, slices, _] = shape(&state.tex);
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
-        let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+        let twins = state.tex.twins().each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
         let of = [mips, slices];
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
         state.wrote |= range.each(mips, slices).any(|i| to(i) != Layout::Home);
+        // (`POLKA_POOL_LIST=1`, a measurement: which depth textures shaders ever wrote, that is, whose twins were needed.)
+        if twins[0] != 0 && !state.tex.twin_written.load(Relaxed) && range.each(mips, slices).any(|i| to(i) == Layout::Written) {
+            state.tex.twin_written.store(true, Relaxed);
+        }
         let (from, target) = (state.now[first], to(first));
         let alike = each.all(|i| state.now[i] == from && to(i) == target);
         if alike {
@@ -1041,8 +1046,12 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let device = &gpu.device;
         let textures = Textures::new(device).expect("textures");
-        let tex = texture(&textures, 1, 3, 53, DEPTH | UNORDERED);
-        let twin = tex.twins[0].clone().expect("one for shaders to write");
+        let shape = Shape { dimension: 3, width: 64, height: 64, depth: 3, mips: 1, format: 53, samples: 1, flags: DEPTH | UNORDERED };
+        let tex = Arc::new(textures.make_with(shape, true).expect("deferred depth"));
+        assert!(tex.twins()[0].is_none());
+        assert!(!tex.twin_written.load(Relaxed));
+        assert!(tex.view(Some(&[57, 5, 0, 0, 1, 0, 0, 0, 0, 0]), true).is_some());
+        let twin = tex.twins()[0].clone().expect("one for shaders to write");
         let bytes = crate::render::testgpu::committed(device, D3D12_HEAP_TYPE_DEFAULT, 6 * SLICE, D3D12_RESOURCE_FLAG_NONE);
         let texels: Vec<u8> = (0..3 * SLICE / 2).flat_map(|i| ((i * 37 + 11) as u16).to_le_bytes()).collect();
         gpu.write_buffer(&bytes, 0, &texels);
@@ -1163,6 +1172,7 @@ mod tests {
         }
         let row = read_back();
         assert_eq!((row(0, 0), row(0, 63), row(1, 5), row(2, 5)), (of(0x777), of(0x777), of(0x1234), of(0x4321)));
+        assert!(tex.twin_written.load(Relaxed));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

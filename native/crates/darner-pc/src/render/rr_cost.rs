@@ -747,3 +747,53 @@ fn what_each_thing_frame_generation_is_told_costs() {
     ];
     compare(gpu, &generated(gpu), &cases);
 }
+
+/// Measure the actual NGX evaluation on a single direct queue. Preserve every
+/// input, the DLAA preset and output precision. Compare raw FP16, including alpha.
+#[test]
+#[ignore = "uses NVIDIA Ray Reconstruction on the GPU at 2560x1440"]
+fn native_rr_evaluation() {
+    let gpu = begins().expect("DX12 GPU");
+    let clock = Clock::new(&gpu, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let base = rays(&gpu);
+    let pitch = SIZE[0] * 8;
+    let len = u64::from(pitch * SIZE[1]);
+    let rows = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_FLAG_NONE);
+    let capture = |one: &One| {
+        gpu.copy_rows(&one.outs[0], &rows, FOUR, SIZE, pitch, false);
+        gpu.read_buffer(&rows, 0, len)
+    };
+    for trial in [
+        case("control", |_| {}),
+        case("explicit read transitions", |h| h.ready = true),
+        case("folded", |h| h.make(c"DLSS.Use.Folded.Network", U(1))),
+        case("unfolded", |h| h.make(c"DLSS.Use.Folded.Network", U(0))),
+    ] {
+        // Equal feature age matters even after Reset.
+        let first = One::new(&gpu, base.clone()).expect("RR preset F");
+        let mut how = base.clone();
+        (trial.differs)(&mut how);
+        let other = One::new(&gpu, how).expect(trial.name);
+        let both = [&first, &other];
+        let mut times = [vec![], vec![]];
+        for n in 0..72 {
+            for i in [n % 2, 1 - n % 2] {
+                let ms = clock.of(&gpu, |list| both[i].record(list, n, n == 0));
+                if n >= 12 { times[i].push(ms); }
+            }
+        }
+        let delta = middle(times[1].iter().zip(&times[0]).map(|(b, a)| b - a).collect());
+        let mut diff = 0;
+        for n in 0..FRAMES {
+            for one in both {
+                clock.of(&gpu, |list| one.record(list, n, n == 0));
+            }
+            let a = capture(&first);
+            let b = capture(&other);
+            assert!(a.iter().any(|&v| v != 0));
+            diff += a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        }
+        println!("{}: {:?} ms, paired {delta:+.4} ms, {diff} bytes differ", trial.name, times.map(middle));
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}

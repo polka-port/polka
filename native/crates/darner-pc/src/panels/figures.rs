@@ -19,6 +19,8 @@ pub(super) struct Figures {
     pub(super) processor: Option<[f32; 2]>,
     /// Ordinary memory: what the game has, and what is free.
     pub(super) memory: Option<[u64; 2]>,
+    /// Compiled pipelines still present on the device.
+    pub(super) ready: u64,
     /// Pipelines that are being made.
     pub(super) waiting: u64,
     /// The size the engine draws in and the size of the picture; all the PC's memory; the PC's memory the card shares (used, may); and lines in words.
@@ -146,7 +148,7 @@ impl Figures {
                 cpu: self.processor.map(|[own, pc]| Cpu { own, pc, busiest_thread: None }),
                 ram: self.memory.map_or(0, |[has, _]| has),
                 vram: self.card_memory.map(|[used, budget]| darner_overlay::Vram { used, budget, ..Default::default() }),
-                pipelines: Pipelines { making: self.waiting, ..Default::default() },
+                pipelines: Pipelines { ready: self.ready, making: self.waiting, ..Default::default() },
                 ram_total: self.memory_in_all,
                 shared: self.shared.map(|[used, may]| (used, may)),
                 notes: self.notes.clone(),
@@ -170,7 +172,9 @@ impl Figures {
     pub(super) fn vodka_pane(&self, all: bool, picture: [u32; 2], left: bool, percent: f32) -> super::Pane {
         let unit = picture[1] as f32 / 720.0;
         let scale = (0.64 * unit * percent).max(11.0 / 13.5);
-        let drawn = self.vodka(all).draw(&darner_overlay::Theme::EMBER, scale);
+        // (The design of 2026-12-27: the game shows through the panel.)
+        const OPACITY: u32 = 78;
+        let drawn = self.vodka(all).draw_with_opacity(&darner_overlay::Theme::POLKA.for_opacity(OPACITY), scale, OPACITY);
         let inset = (11.0 * unit).round() as u32;
         let x = if left { inset } else { picture[0].saturating_sub(drawn.width + inset) };
         let texels = drawn.pixels.iter().zip(&drawn.alpha).map(|(&[r, g, b], &a)| u32::from(a) << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).collect();
@@ -189,9 +193,23 @@ impl Figures {
         let mode = if drawn == picture {
             format!("{who} DLAA, native {}p", picture[1])
         } else {
-            format!("{who}, {:.0}% of {}p", 100.0 * drawn[1] as f32 / picture[1].max(1) as f32, picture[1])
+            // The mode by its name, as the settings call it: the share of the output's height that is drawn.
+            let share = drawn[1] as f32 / picture[1].max(1) as f32;
+            let name = match share {
+                0.72.. => "Ultra Quality",
+                0.62.. => "Quality",
+                0.54.. => "Balanced",
+                0.42.. => "Performance",
+                _ => "Ultra Performance",
+            };
+            format!("{who} {name}, {}p to {}p", drawn[1], picture[1])
         };
         let mut notes = vec![("Rendering", mode, false), ("Ray Reconstruction", if made.rays { "On" } else { "Off" }.to_owned(), false)];
+        let (processor, card) = super::overlay::specs::names();
+        notes.push(("CPU", processor, false));
+        if let Some(card) = card {
+            notes.push(("GPU", card, false));
+        }
         let short = |text: String, cut: &str| text.strip_prefix(cut).map_or(text.clone(), str::to_owned);
         notes.push(("DLSS 5", short(made.neural, "DLSS 5: ").replace("DLSS 5 is off", "Off"), false));
         notes.push(("Frame generation", short(made.generated, "Frame generation: ").replace("Frame generation is off", "Off"), false));
@@ -207,7 +225,7 @@ impl Figures {
             if in_all > 0 {
                 notes.push(("Card total", format!("{:.1} GB", gb(in_all)), false));
             }
-            let how = if used > may { "Over budget: Windows swaps it" } else if is_short { "Short: textures are held back" } else { "Fits" };
+            let how = if used > may { "Above target" } else if is_short { "Low headroom" } else { "Fits" };
             notes.push(("VRAM state", how.to_owned(), used > may || is_short));
         }
         self.shared = shared;
@@ -279,7 +297,10 @@ mod tests {
         f.card_memory = Some([11 << 30, 10 << 30]);
         f.processor = Some([41.6, 55.0]);
         f.memory = Some([13 << 30, 512 << 20]);
+        f.ready = 9849;
         f.waiting = 12;
+        let counts = f.vodka(true).full.unwrap().pipelines;
+        assert_eq!((counts.ready, counts.making), (9849, 12));
         let all = f.page(true);
         for said in ["97%", "11.0 GB of 10.0 GB", "game 42%   all 55%", "game 13.0 GB   free 0.5 GB", "12"] {
             assert!(all.text().contains(&said), "{said}: {:?}", all.text());

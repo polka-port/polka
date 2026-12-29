@@ -191,3 +191,10 @@
 .bench-head h1 { margin: 0; }
 .bench-head .bench-link { text-decoration: underline; text-underline-offset: 3px; }
 .bench-head .bench-actions { margin-inline-start: auto; }
+
+.bench-result { display: flex; flex-direction: column; gap: 8px; padding: 10px 0; border-top: 1px solid var(--border); }
+.bench-result:first-of-type { border-top: 0; }
+.bench-result-head { display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
+.bench-result-head span { color: var(--fg-muted); flex: 1; }
+.bench-pictures { display: grid; grid-template-columns: 1.6fr 1fr; gap: 10px; align-items: start; }
+.bench-pictures img { width: 100%; height: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-elevated); }

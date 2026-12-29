@@ -257,7 +257,7 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
     }
     tracing::info!("upscaler: {}", asked());
     // (VODKA leaves the filters on: without them it saw red blotches in car windows, and slower scenes full of reflections. So the player can.)
-    if asked().who == Who::Dlss && super::rr::on() {
+    if asked().who == Who::Dlss && super::rr::on() || super::rr::cleaner_asked() {
         // How many rows are drawn, by the settings of this start. A ray for each point without the engine's filters is too little for the
         // model below 1080 of them: what a car's paint mirrors came in blotches that changed from frame to frame (seen at 1280 x 720).
         let rows = crate::settings::output().map(|(_, rows)| drawn(rows as i32, f32::from_bits(asked().part)));

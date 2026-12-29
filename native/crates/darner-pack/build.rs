@@ -60,6 +60,10 @@ fn main() {
     let alone = |name: &str| std::fs::read_to_string(root.join(format!("{name}.tabled"))).is_ok_and(|t| t.starts_with("# alone"));
     let mut jobs: Vec<(String, &Path, bool)> = sources.iter().filter(|(name, _)| !alone(name)).map(|(name, from)| (name.clone(), &**from, false)).collect();
     jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| (format!("{name}.tabled"), &**from, true)));
+    let temporal = "34fb51b8a0312e82.compute";
+    let padded = "34fb51b8a0312e82.compute.padded";
+    let (_, source) = sources.iter().find(|(name, _)| name == temporal).expect("temporal light");
+    jobs.push((padded.into(), source, true));
     let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..4 {
@@ -81,6 +85,7 @@ fn main() {
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DDARNER_VIEW_HEAP_SIZE=1000000u"])
                         .args(tabled.then_some("-DDARNER_PACK_TABLES"))
+                        .args((name == padded).then_some("-DLIGHT_PITCH"))
                         .arg("-I")
                         .arg(&root)
                         .arg(&source)

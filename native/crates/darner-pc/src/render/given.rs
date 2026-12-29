@@ -22,10 +22,13 @@ pub(crate) enum Went {
     NoRays,
     /// Ray Reconstruction does its work ([`super::raw`]).
     Steadied,
+    /// It ran in the frame before, and runs again in the next ([`super::alternate`]).
+    Rested,
 }
 
 /// The names of those that were left out, from [`Went::Nowhere`] on.
-const LEFT_OUT: [&str; 5] = ["without numbers of groups", "without a pipeline", "without arguments", "without rays", "left to Ray Reconstruction"];
+const LEFT_OUT: [&str; 6] =
+    ["without numbers of groups", "without a pipeline", "without arguments", "without rays", "left to Ray Reconstruction", "run every other frame"];
 
 /// How bytes got where they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

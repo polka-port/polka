@@ -211,13 +211,21 @@ void cell_probes(Surface s, uint probe, uint3 p, uint stride, int layers, inout 
     {
         float pz = asfloat(p.y);
         if (pz < 0.0f) break;
+#ifndef POLKA_PROBE_TAIL
         const uint3 next = probe_buf.Load3((probe + stride) * 12u + s.probe_base);
+#endif
         float dz = abs(pz - s.z);
         float3 rn = normal_bytes(p.z);
         weigh(s, probe, p.x, pz, dz, rn, max(dot(rn, s.n), 0.0f), k);
         if ((int)p.x >= 0) break;
         probe += stride;
+#ifdef POLKA_PROBE_TAIL
+        // No probe is consumed after the last layer or a terminal record.
+        if (left == 1) break;
+        p = probe_buf.Load3(probe * 12u + s.probe_base);
+#else
         p = next;
+#endif
     }
 }
 
@@ -290,7 +298,12 @@ void main(uint3 gid : SV_GroupID, uint2 gtid : SV_GroupThreadID)
     const uint gi_at = (shifts << 2u) & 12u, env_at = shifts & 12u, exp_at = (shifts >> 2u) & 12u, cam_at = (shifts >> 4u) & 12u;
     const uint probe_at = (shifts >> 28u) & 12u, sh_at = (shifts >> 26u) & 12u;
 
+#ifdef POLKA_GATHER_ROWS
+    // The tile writer counts sets of four consecutive groups in X.
+    const uint group = (gid.x << 2u) + gid.y + ud[1].z;
+#else
     const uint group = gid.x + ud[1].z;
+#endif
     const float4 size = asfloat(U(cam_buf.Load4(cam_at + 68u)));
     const int layers = min(asint(cb_main[31].y), 4096);
     const bool checker = cb_main[31].z != 0u;

@@ -20,7 +20,7 @@ const WAITS: Duration = Duration::from_secs(10);
 
 fn folder() -> Option<PathBuf> {
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = of("DARNER_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("darner")));
+    let home = of("DARNER_HOME").or_else(darner_core::config::local_home);
     let set = std::env::var("DARNER_SCREENSHOT_DIR").ok().filter(|set| !set.trim().is_empty());
     folder_for(Some(set.as_deref().unwrap_or(crate::settings::screenshot_folder())), of("USERPROFILE"), home)
 }

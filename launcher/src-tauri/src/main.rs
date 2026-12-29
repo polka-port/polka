@@ -1095,6 +1095,7 @@ fn main() {
             benchmark_history,
             open_benchmark_run,
             delete_benchmark_run,
+            benchmark_pictures,
             start_benchmark,
             stop_benchmark,
             save_benchmark_report,
@@ -1188,6 +1189,14 @@ fn benchmark_history(state: State<'_, Launcher>, cache_dir: PathBuf) -> benchmar
 #[tauri::command]
 fn open_benchmark_run(state: State<'_, Launcher>, id: String) -> Reply<()> {
     reply(benchmark::run_directory(&state.base, &id).and_then(|dir| open_directory(&dir)))
+}
+
+#[tauri::command]
+async fn benchmark_pictures(state: State<'_, Launcher>, id: String) -> Reply<benchmark::Pictures> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(benchmark::pictures(&state.base, &id)))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

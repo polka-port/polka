@@ -31,6 +31,34 @@ use crate::d3d::err;
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
 /// Bytes of a heap for either. (A larger texture gets one of its own size.)
 const HEAP: [u64; 2] = [4 << 20, 32 << 20];
+
+#[derive(Debug, PartialEq, Eq)]
+enum Spare {
+    Pending,
+    Ready,
+    Release,
+    Removed,
+}
+
+fn spare_state(value: u64, short: bool) -> Spare {
+    match value {
+        0 => Spare::Pending,
+        1 if short => Spare::Release,
+        1 => Spare::Ready,
+        _ => Spare::Removed,
+    }
+}
+
+#[test]
+fn only_a_completed_spare_with_room_can_be_used() {
+    for short in [true, false] {
+        assert_eq!(spare_state(0, short), Spare::Pending);
+        assert_eq!(spare_state(u64::MAX, short), Spare::Removed);
+    }
+    assert_eq!(spare_state(1, true), Spare::Release);
+    assert_eq!(spare_state(1, false), Spare::Ready);
+}
+
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
 /// Textures that move at a time, and their bytes; the same when the card is short of memory.
@@ -49,6 +77,13 @@ const CHUNKS: usize = 16;
 const CHUNKS_KEPT: usize = 2;
 /// Bytes of rows the card gets in one go.
 const AT_ONCE: u64 = 64 << 20;
+/// Bytes of rows the card gets in one frame for textures that are shown already and become finer. However many of them the engine asks for in a
+/// frame, they do not all come in one: a frame that brings hundreds of megabytes is a long one. From Tequila (`render/files_card.rs`,
+/// GPL-3.0-or-later). Only with `POLKA_FINER_A_FRAME=1`: with it textures stay coarse for seconds after a fast move, which the player sees.
+const FINER_A_FRAME: u64 = 48 << 20;
+/// When no frame begins for so long, as while the game loads, the next one is taken to have begun.
+const FRAME_MOST: Duration = Duration::from_millis(250);
+static PACED: super::switched::Switch = super::switched::Switch::for_trying("POLKA_FINER_A_FRAME", "textures that become finer come 48 MiB a frame");
 /// So many lists are on their way at most; what comes meanwhile goes into the next one together. (Some drivers are through with no more than about 200
 /// lists a second, however little is in them: with one for each texture thousands wait there, and textures come many seconds late.)
 const FLYING: usize = 3;
@@ -105,6 +140,13 @@ impl Stretches {
         self.free.insert(at, len);
         self.longest = self.longest.max(len);
     }
+}
+
+/// Until the first DXGI report there may still be a local target. Thereafter
+/// obey both the report and that target. A negative result makes an existing
+/// heap eligible to move. Exactly full means no new local heaps and no move.
+fn file_room(left: i64, local: u64, target: Option<u64>) -> i64 {
+    target.map_or(left, |most| left.min(most as i64 - local as i64))
 }
 
 /// Whether a heap of `heap` bytes is to become empty for want of room: one on the card (`Some(false)`), or one beside it, for there is room again
@@ -168,6 +210,7 @@ enum Stand {
 
 /// A texture of the files' on the card, with the levels from one on.
 pub(super) struct Tex {
+    pub(super) identity: Option<Arc<super::ntc::Identity>>,
     me: Weak<Tex>,
     card: Arc<Card>,
     desc: D3D12_RESOURCE_DESC1,
@@ -208,6 +251,7 @@ impl Tex {
         };
         let finest = Rows::of(layout, base, 1).bytes();
         Arc::new_cyclic(|me| Tex {
+            identity: (held == 0 && super::ntc::observing()).then(super::ntc::Identity::new),
             me: me.clone(),
             card: card.clone(),
             desc,
@@ -367,6 +411,44 @@ pub(super) struct Job {
 struct Jobs {
     first: VecDeque<Job>,
     rest: VecDeque<Job>,
+    pace: Pace,
+}
+
+/// How many of a frame's bytes for finer levels are spent ([`FINER_A_FRAME`]).
+#[derive(Default)]
+struct Pace {
+    frame: u64,
+    since: Option<Instant>,
+    spent: u64,
+}
+
+impl Pace {
+    /// Everything may be spent again once another frame began, or none did for a while.
+    fn turn(&mut self, frame: u64, now: Instant) {
+        if self.frame != frame || self.since.is_none_or(|t| now.duration_since(t) >= FRAME_MOST) {
+            (self.frame, self.since, self.spent) = (frame, Some(now), 0);
+        }
+    }
+
+    /// Which of the waiting jobs go in one list; of each its handle, the texture it fills, the one it takes levels from (so it makes a texture finer
+    /// that is shown already), and its bytes. One that shows a texture for the first time always goes. Of the finer ones as many go as the frame has
+    /// bytes for, and one at least; the others wait, and with them what was asked for later for the same handles or builds on their textures.
+    fn picks(&mut self, jobs: impl Iterator<Item = (u64, usize, Option<usize>, u64)>) -> Vec<bool> {
+        let (mut handles, mut textures, mut list) = (Vec::new(), Vec::new(), 0);
+        jobs.map(|(handle, into, from, bytes)| {
+            let behind = handles.contains(&handle) || textures.contains(&into) || from.is_some_and(|from| textures.contains(&from));
+            let over = from.is_some() && bytes > 0 && self.spent > 0 && self.spent + bytes > FINER_A_FRAME;
+            if list >= AT_ONCE || behind || over {
+                handles.push(handle);
+                textures.push(into);
+                return false;
+            }
+            self.spent += if from.is_some() { bytes } else { 0 };
+            list += bytes;
+            true
+        })
+        .collect()
+    }
 }
 
 impl Jobs {
@@ -388,7 +470,16 @@ impl Jobs {
     }
 
     /// Some for one list: those that are waited for by themselves, for a list is through as a whole.
-    fn next(&mut self) -> Vec<Job> {
+    /// `frame`: how many frames began. Of those nobody waits for, the ones that make a shown texture finer go by the frame's bytes ([`Pace`]).
+    fn next(&mut self, frame: u64) -> Vec<Job> {
+        if self.first.is_empty() && !self.rest.is_empty() && PACED.on() {
+            self.pace.turn(frame, Instant::now());
+            let of = |j: &Job| (j.handle, Arc::as_ptr(&j.into) as usize, j.kept.as_ref().map(|k| Arc::as_ptr(&k.0) as usize), j.uploads.iter().map(|u| u.bytes).sum::<u64>());
+            let goes = self.pace.picks(self.rest.iter().map(of));
+            let (go, wait): (Vec<_>, Vec<_>) = self.rest.drain(..).zip(goes).partition(|(_, goes)| *goes);
+            self.rest.extend(wait.into_iter().map(|(j, _)| j));
+            return go.into_iter().map(|(j, _)| j).collect();
+        }
         let jobs = if self.first.is_empty() { &mut self.rest } else { &mut self.first };
         let (mut n, mut bytes) = (0, 0);
         while n < jobs.len() && bytes < AT_ONCE {
@@ -430,6 +521,8 @@ pub(super) struct Counts {
     parts_kept: AtomicU64,
     /// Heaps that were made before they were needed.
     ahead: AtomicU64,
+    shared_short: AtomicU64,
+    shared_failed: AtomicU64,
     /// Times somebody had to wait for room to lay rows out in.
     waits: AtomicU64,
     read_back: AtomicU64,
@@ -442,6 +535,7 @@ pub(super) struct Counts {
 
 /// See the module.
 pub(super) struct Card {
+    ntc: Option<super::ntc::Staged>,
     device: ID3D12Device10,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -457,10 +551,15 @@ pub(super) struct Card {
     short: AtomicBool,
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
     left: AtomicI64,
+    /// How many frames began.
+    frames: AtomicU64,
     room: Mutex<Room>,
     jobs: Mutex<Jobs>,
     /// A heap for large textures that was made before anybody needed it ([`Card::heap_ahead`]).
     ready: Mutex<Option<ID3D12Heap>>,
+    /// The spare is not offered to texture writers before its own paging fence signals.
+    paging: Mutex<Option<(ID3D12Heap, ID3D12Fence)>>,
+    async_spare: AtomicBool,
     /// Set when there is something to do; set when the card has come so far.
     woken: [Event; 2],
     adapter: Option<IDXGIAdapter3>,
@@ -470,6 +569,18 @@ pub(super) struct Card {
 
 impl Drop for Card {
     fn drop(&mut self) {
+        if let Some(pair) = lock(&self.paging).take() {
+            let start = Instant::now();
+            // SAFETY: no producers remain. A removed device reports u64::MAX.
+            while unsafe { pair.1.GetCompletedValue() } == 0 {
+                if start.elapsed() >= Duration::from_secs(2) {
+                    tracing::warn!("files: spare paging stalled at shutdown, retaining the heap and fence until process exit");
+                    std::mem::forget(pair);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         let sent = *lock(&self.sent);
         if sent > 0 {
             // SAFETY: our fence; without an event the call returns when it has come so far.
@@ -489,6 +600,7 @@ impl Card {
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
             Ok(Arc::new(Card {
+                ntc: super::ntc::Staged::configured(),
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
                 sent: Mutex::new(0),
@@ -497,10 +609,13 @@ impl Card {
                 graves: Mutex::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
-                left: AtomicI64::new(i64::MAX),
+                left: AtomicI64::new(file_room(i64::MAX, 0, limit::file_target())),
+                frames: AtomicU64::new(0),
                 room: Mutex::default(),
                 jobs: Mutex::default(),
                 ready: Mutex::default(),
+                paging: Mutex::default(),
+                async_spare: AtomicBool::new(std::env::var("POLKA_ASYNC_SPARE").is_ok_and(|s| s == "1")),
                 woken: [Event::new()?, Event::new()?],
                 adapter,
                 failures: Mutex::default(),
@@ -518,6 +633,30 @@ impl Card {
             tracing::warn!(why, "PC renderer: a file's texture");
             all.push(why.to_owned());
         }
+    }
+
+    /// Failed placement is not a failed texture. Count and report the fallback,
+    /// then let the normal path try a local heap.
+    fn shared_file_heap(&self, size: u64) -> Option<ID3D12Heap> {
+        match limit::can_share(size) {
+            Err(why) => {
+                if self.counts.shared_short.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!(why, "PC renderer: a texture heap stays local for lack of shared memory, the target may be exceeded");
+                }
+            }
+            Ok(()) => {
+                let result = self.heap(size, limit::ordinary()).map_err(err("a shared texture heap")).and_then(|heap| heap.ok_or_else(|| "no shared texture heap".into()));
+                match result {
+                    Ok(heap) => return Some(heap),
+                    Err(why) => {
+                        if self.counts.shared_failed.fetch_add(1, Relaxed) == 0 {
+                            tracing::warn!(why, "PC renderer: a shared texture heap could not be made, trying the card");
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// A stretch of a heap of this kind for a texture, and the heap.
@@ -541,12 +680,12 @@ impl Card {
                 }
             }
         }
-        let ordinary = (full && limit::ordinary_has(size)).then(|| self.heap(size, limit::ordinary()).ok().flatten()).flatten();
+        let ordinary = if full { self.shared_file_heap(size) } else { None };
         let beside = ordinary.is_some();
         let heap = match ordinary {
             Some(heap) => Some(heap),
             None => {
-                let ready = (kind == 1 && size == HEAP[1]).then(|| lock(&self.ready).take()).flatten();
+                let ready = (kind == 1 && size == HEAP[1]).then(|| self.take_spare()).flatten();
                 let heap = match ready {
                     Some(heap) => Some(heap),
                     None => self.heap(size, D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }).map_err(err("a heap for textures"))?,
@@ -606,7 +745,7 @@ impl Card {
             let rested = |h: &Heap| h.closing.is_none() && h.used > 0 && h.rests.is_none_or(|r| r.elapsed() >= REST);
             if closing == 0
                 && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), HEAP[kind])
-                && (from || limit::ordinary_has(HEAP[kind]))
+                && (from || limit::can_share(HEAP[kind]).is_ok())
                 && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && h.bytes == HEAP[kind]).min_by_key(|h| h.used)
             {
                 h.closing = Some(Instant::now());
@@ -658,15 +797,25 @@ impl Card {
         heaps.iter().flatten().flatten().filter(|h| h.beside == beside).fold((0, 0), |(all, free), h| (all + h.bytes, free + h.bytes - h.used))
     }
 
-    /// What we may have of the card's memory, and what we have.
-    pub(super) fn budget(&self) -> Option<(u64, u64)> {
+    /// The local target, the amount in use and what streaming can count on.
+    pub(super) fn budget(&self) -> Option<(u64, u64, u64)> {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a plain query into our own structure.
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
-        let (room, used) = (limit::of(info.Budget), info.CurrentUsage);
+        let [room, detail] = limit::both(info.Budget);
+        let used = info.CurrentUsage;
         self.short.store(used + SHORT > room, Relaxed);
-        self.left.store(limit::left([used, room]), Relaxed);
-        Some((room, used))
+        let left = limit::left([used, room]);
+        if let Some(target) = limit::file_target() {
+            // Serialize the local sum and the new allowance with take(). Every
+            // new local heap debits this allowance before the lock is released.
+            let heaps = lock(&self.heaps);
+            let local = heaps.iter().flatten().flatten().filter(|h| !h.beside).map(|h| h.bytes).sum();
+            self.left.store(file_room(left, local, Some(target)), Relaxed);
+        } else {
+            self.left.store(left, Relaxed);
+        }
+        Some((room, used, detail))
     }
 
     fn chunk(&self, bytes: u64) -> Result<Arc<Chunk>, String> {
@@ -753,10 +902,14 @@ impl Card {
         let (chunk, at) = self.room(bytes, true).map_err(|why| self.failed(&why)).ok()?;
         // SAFETY: a stretch of a mapped buffer that is this call's alone.
         let memory = unsafe { std::slice::from_raw_parts_mut((chunk.cpu + at as usize) as *mut u8, bytes as usize) };
-        let laid = read.lay(pieces, &rows, memory);
+        let staged = self.ntc.as_ref().map(|ntc| (ntc, to.desc.Format.0 as u32));
+        let laid = read.lay_staged(pieces, &rows, memory, staged);
         let (mut parts, mut done) = (Vec::with_capacity(pieces.len()), Vec::with_capacity(pieces.len()));
         for ((&(level, slice), (from, r)), ok) in pieces.iter().zip(&rows).zip(laid) {
             if ok && let Some(part) = to.part(level, slice) {
+                if level == 0 && slice == 0 && let Some(id) = &to.identity {
+                    id.note(read, to.desc.Format.0 as u32);
+                }
                 parts.push((part, r.footprint(to.desc.Format, at + from)));
                 done.push((level, slice));
             }
@@ -795,7 +948,16 @@ impl Card {
 
     /// Jobs for one list.
     fn next(&self) -> Vec<Job> {
-        lock(&self.jobs).next()
+        lock(&self.jobs).next(self.frames.load(Relaxed))
+    }
+
+    /// A frame begins: it has bytes for finer levels again, and whatever waits for them goes.
+    pub(super) fn begins(&self) {
+        self.frames.fetch_add(1, Relaxed);
+        if !lock(&self.jobs).is_empty() {
+            // SAFETY: our event.
+            let _ = unsafe { SetEvent(self.woken[0].0) };
+        }
     }
 
     /// A heap of the card's for textures. (Not cleared: each is filled as a whole.)
@@ -811,11 +973,70 @@ impl Card {
         unsafe { self.device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
     }
 
+    fn take_spare(&self) -> Option<ID3D12Heap> {
+        if let Some(heap) = lock(&self.ready).take() {
+            return Some(heap);
+        }
+        if !self.async_spare.load(Relaxed) {
+            return None;
+        }
+        // The maintenance thread may hold paging while looking at the heaps we have locked.
+        // Never wait for it. The next maintenance round can be another 250 ms away.
+        let mut paging = match self.paging.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let (_, fence) = paging.as_ref()?;
+        // SAFETY: only the paging request can signal this value. Never accept device removal.
+        if spare_state(unsafe { fence.GetCompletedValue() }, self.short.load(Relaxed)) != Spare::Ready {
+            return None;
+        }
+        self.counts.ahead.fetch_add(1, Relaxed);
+        paging.take().map(|pair| pair.0)
+    }
+
+    fn page_spare(&self, size: u64) -> windows::core::Result<(ID3D12Heap, ID3D12Fence)> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+            ..Default::default()
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: one fresh heap and fence per request. The caller retains them until completion.
+        unsafe {
+            self.device.CreateHeap(&desc, &mut heap)?;
+            let heap = heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            self.device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, &[Some(heap.cast()?)], &fence, 1)?;
+            Ok((heap, fence))
+        }
+    }
+
     /// Sees to it that a heap for large textures is there before the last ones are full. It takes some milliseconds to make, and the thread that sends
     /// textures to the card would stand still for them, with the books of the heaps in its hand. (By a thread nobody waits for.)
     pub(super) fn heap_ahead(&self) {
         let size = HEAP[1];
-        let short = self.short.load(Relaxed) || limit::beside() && self.left.load(Relaxed) < 2 * size as i64;
+        let short = self.short.load(Relaxed) || limit::six_gib() || limit::beside() && self.left.load(Relaxed) < 2 * size as i64;
+        // Only maintenance waits for this lock. Demand allocations use try_lock.
+        let mut paging = lock(&self.paging);
+        if let Some((_, fence)) = paging.as_ref() {
+            // SAFETY: this fence has only one signal, issued by EnqueueMakeResident.
+            let state = spare_state(unsafe { fence.GetCompletedValue() }, short);
+            if state == Spare::Pending {
+                return;
+            }
+            let (heap, _) = paging.take().expect("the pending spare");
+            if state == Spare::Removed {
+                self.async_spare.store(false, Relaxed);
+                self.failed("device removed while paging a spare texture heap");
+            } else if state == Spare::Ready {
+                *lock(&self.ready) = Some(heap);
+                self.counts.ahead.fetch_add(1, Relaxed);
+            }
+            return;
+        }
         let mut ready = lock(&self.ready);
         if short {
             let gone = ready.take();
@@ -830,6 +1051,20 @@ impl Card {
         let longest = lock(&self.heaps)[1].iter().flatten().filter(|h| !h.beside && h.closing.is_none()).map(|h| h.stretches.longest).max();
         // (Nothing at all: the game has not begun with its textures.)
         if longest.is_none_or(|bytes| bytes >= size / 4) {
+            return;
+        }
+        if self.async_spare.load(Relaxed) {
+            match self.page_spare(size) {
+                Ok(pair) => {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    *paging = Some(pair);
+                    FIRST.call_once(|| tracing::info!("files: asynchronous paging of the spare texture heap started"));
+                }
+                Err(e) => {
+                    self.async_spare.store(false, Relaxed);
+                    tracing::warn!(error = %e, "files: spare heap paging declined, resuming ordinary allocation next round");
+                }
+            }
             return;
         }
         match self.heap(size, D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }) {
@@ -915,7 +1150,7 @@ impl Card {
         let room = lock(&self.room).all.len();
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
-             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} made ahead; {} MiB of heaps beside the card",
+             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} made ahead; {} MiB of heaps beside the card; shared placement: {} short, {} failed",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -935,6 +1170,8 @@ impl Card {
             n(&c.stubborn),
             n(&c.ahead),
             beside >> 20,
+            n(&c.shared_short),
+            n(&c.shared_failed),
         )
     }
 }
@@ -1309,6 +1546,19 @@ mod tests {
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 
+    #[test]
+    fn six_gib_file_room_is_bounded_before_and_after_the_first_report() {
+        let heap = HEAP[1];
+        let target = Some(2 * heap);
+        assert_eq!(file_room(i64::MAX, 0, None), i64::MAX);
+        assert_eq!(file_room(i64::MAX, 0, target), 2 * heap as i64);
+        assert_eq!(file_room(2 << 30, heap, target), heap as i64);
+        assert_eq!(file_room(-10, 0, target), -10);
+        assert_eq!(turns(true, file_room(2 << 30, 2 * heap, target), heap), None);
+        assert_eq!(turns(true, file_room(2 << 30, 3 * heap, target), heap), Some(false));
+        assert_eq!(turns(true, file_room(2 << 30, 3 * heap, None), heap), Some(true));
+    }
+
     /// With no room left on the card textures go beside it, and come back when there is room; they are the same everywhere.
     #[test]
     fn what_the_card_has_no_room_for_lies_beside_it() {
@@ -1442,7 +1692,7 @@ mod tests {
         jobs.hurry(9);
         assert!(jobs.first.is_empty());
         jobs.hurry(5);
-        let next = |jobs: &mut Jobs| jobs.next().iter().map(|j| j.handle).collect::<Vec<_>>();
+        let next = |jobs: &mut Jobs| jobs.next(0).iter().map(|j| j.handle).collect::<Vec<_>>();
         // (A second one behind it, and in a list of its own is only what is waited for.)
         jobs.hurry(6);
         assert_eq!(jobs.rest.iter().map(|j| j.handle).collect::<Vec<_>>(), [7]);

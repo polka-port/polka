@@ -49,6 +49,8 @@ pub(crate) struct Mapper {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     pending: Mutex<Pending>,
+    /// Published while holding pending. A new batch cannot reuse a value once tell takes its rows.
+    requested: AtomicU64,
     /// There is something for the thread.
     some: Condvar,
     /// (One batch after the other, and the fence's values go up.)
@@ -97,6 +99,7 @@ impl Mapper {
             queue,
             fence,
             pending: Mutex::new(Pending { rows: Vec::new(), value: 1, asleep: false }),
+            requested: AtomicU64::new(0),
             some: Condvar::new(),
             telling: Mutex::new(None),
             told: AtomicU64::new(0),
@@ -120,7 +123,11 @@ impl Mapper {
             return;
         }
         let mut p = self.pending();
+        let first = p.rows.is_empty();
         p.rows.extend(rows.iter().map(|&row| Asked { buffer: buffer.clone(), heap: heap.cloned(), row }));
+        if first {
+            self.requested.store(p.value, Release);
+        }
         let asleep = std::mem::take(&mut p.asleep);
         drop(p);
         self.asked.fetch_add(rows.len() as u64, Relaxed);
@@ -235,16 +242,26 @@ impl Mapper {
         }
     }
 
-    /// Lists sent to `queue` from now on find all memory that was asked for before.
-    pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
+    /// A queue already ordered behind this batch needs neither the pending lock nor another fence query.
+    pub(super) fn covered(&self, mapped: u64) -> bool {
+        self.requested.load(Acquire) == mapped
+    }
+
+    /// Return only the value actually completed or waited on, never a newer pending request.
+    pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<u64, String> {
         self.tell()?;
         let n = self.told.load(Acquire);
-        if self.done() >= n {
-            return Ok(());
+        let done = self.done();
+        if done == u64::MAX {
+            return Err("device removed while checking the mapping fence".into());
+        }
+        if done >= n {
+            return Ok(n);
         }
         self.waits.fetch_add(1, Relaxed);
         // SAFETY: a queue of the same device; the signal for the value is on ours already.
-        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))
+        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))?;
+        Ok(n)
     }
 
     pub(crate) fn line(&self) -> String {

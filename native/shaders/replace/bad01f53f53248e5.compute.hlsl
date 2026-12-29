@@ -196,7 +196,17 @@ void main(uint3 group : SV_GroupID)
         tileClass[group.xy] = (byMask + byRoughness == 256u ? 0u : all ? 8u : 1u) | (byRoughness != 0u ? 2u : 0u) | (byMask != 0u ? 4u : 0u);
         const uint shift = listRows[13].w != 0u ? 2u : 3u;
         uint place;
+#ifdef POLKA_GATHER_ROWS
+        // A tile takes four or eight groups. Make four rows, with
+        // one or two X groups per tile. At 3840 x 2160 X <= 64,800.
+        // The first tile of each list sets Y. An empty list keeps X=0.
+        const uint at = list * 32u + COUNTS_AT;
+        listCounts.InterlockedAdd(at, 1u << (shift - 2u), place);
+        if (place == 0u) listCounts.Store(at + 4u, 4u);
+        place <<= 2u;
+#else
         listCounts.InterlockedAdd(list * 32u + COUNTS_AT, 1u << shift, place);
+#endif
         const uint2 tiles = (uint2(cam.xy) + 15u) >> 4;
         tileList[tiles.x * tiles.y * list + (place >> shift)] = (group.x << 4) | (group.y << 20);
     }

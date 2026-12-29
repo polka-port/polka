@@ -27,13 +27,13 @@ test('launcher modules have no import cycles and pages never import the shell', 
   for (const name of graph.keys()) visit(name, [])
 })
 
-const names = ['gameFileWarning', 'getTopbarSubtitle', 'primaryTab', 'sectionTabs', 'selectSub', 'selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix', 'selectSettingsSection', 'resetActiveSettingsTab', 'updateSystemBadge']
+const names = ['gameFileWarning', 'getTopbarSubtitle', 'primaryTabs', 'primaryButton', 'primaryTab', 'sectionTabs', 'selectSub', 'selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix', 'selectSettingsSection', 'resetActiveSettingsTab', 'updateSystemBadge']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
 assert.equal(handlers.length, names.length)
 const registry = statements.find(node => ts.isVariableStatement(node) &&
   node.declarationList.declarations[0].name.getText() === 'pages')
 const tabs = statements.filter(node => ts.isVariableStatement(node) &&
-  ['primary', 'subTabs'].includes(node.declarationList.declarations[0].name.getText()))
+  node.declarationList.declarations[0].name.getText() === 'subTabs')
 const script = launcherScript([registry, ...tabs, ...handlers].map(node => node.getText().replace(/^export /, '')).join('\n') + '\nObject.keys(pages)')
 
 function fixture() {
@@ -63,7 +63,7 @@ function fixture() {
     refreshSaveSources: () => calls.push('saves'),
   }
   const ids = runInNewContext(script, state)
-  assert.deepEqual([...runInNewContext('primary', state)], ['Settings', 'Saves', 'Mods', 'System'])
+  assert.deepEqual([...state.primaryTabs()], ['Settings', 'Saves', 'Mods', 'System', 'Benchmark'])
   const original = state.el
   state.badge = {}
   state.tabSystem = { ...original('tab-System'), setAttribute(k, v) { this[k] = v }, removeAttribute(k) { delete this[k] } }
@@ -73,16 +73,29 @@ function fixture() {
   return state
 }
 
-test('Benchmark is a Windows-only section of System and falls back to Health', () => {
+test('Only the available Benchmark tab shows BETA and its translated name', () => {
+  const s = fixture()
+  s.tx = id => id === 'Benchmark' ? 'Prueba de rendimiento' : id
+  const nav = () => s.primaryTabs().map(s.primaryButton).join('')
+  assert.equal(nav().match(/BETA/g)?.length, 1)
+  assert.match(s.primaryButton('Benchmark'), /data-tab="Benchmark"[^>]*>Prueba de rendimiento <bdi [^>]+>BETA<\/bdi>/)
+  assert.match(s.primaryButton('System'), /id="nav-badge-system"/)
+  s.boot.platform.actions = []
+  assert.doesNotMatch(nav(), /Benchmark|BETA/)
+})
+
+test('Benchmark has its own tab if supported and otherwise falls back to Health', () => {
   const s = fixture()
   s.selectTab('System')
   const sections = () => [...s.sectionTabs().matchAll(/data-sub="([^"]+)"/g)].map(match => match[1])
-  assert.deepEqual(sections(), ['Health', 'Runtimes', 'Benchmark', 'Logs'])
-  s.selectSub('Benchmark')
+  assert.deepEqual(sections(), ['Health', 'Runtimes', 'Logs'])
+  s.selectTab('Benchmark')
   assert.equal(s.tab, 'Benchmark')
   assert.equal(s.subTab, 'Benchmark')
   assert.equal(s.pane.innerHTML, 'benchmark')
-  assert.equal(s.pane['aria-labelledby'], 'tab-System')
+  assert.equal(s.pane['aria-labelledby'], 'tab-Benchmark')
+  assert.match(s.primaryButton('Benchmark'), /aria-selected="true"/)
+  s.selectTab('System')
   s.selectSub('Logs')
   assert.equal(s.tab, 'Logs')
   s.boot.platform.actions = []

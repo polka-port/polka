@@ -259,7 +259,7 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
 fn preset_caption(preset: &str) -> Option<u32> {
     // shell.css uses --bg for --frame. Store palette.ts colors in COLORREF order (0x00BBGGRR).
     Some(match preset {
-        "ember" => 0x000a_0b0c,
+        "ember" => 0x0012_0e0d,
         "obsidian" => 0x000c_0c0c,
         "paper" => 0x00f3_f6f7,
         "vice" => 0x0014_070b,
@@ -1421,7 +1421,7 @@ mod tests {
     #[test]
     fn every_palette_has_an_explicit_windows_caption() {
         for (preset, [r, g, b], dark) in [
-            ("ember", [0x0c, 0x0b, 0x0a], true),
+            ("ember", [0x0d, 0x0e, 0x12], true),
             ("obsidian", [0x0c, 0x0c, 0x0c], true),
             ("paper", [0xf7, 0xf6, 0xf3], false),
             ("vice", [0x0b, 0x07, 0x14], true),

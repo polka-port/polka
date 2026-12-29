@@ -575,11 +575,24 @@ impl Feature {
 /// The file Darner's releases come with, where Darner looks for it. It has the library's name but another size than NVIDIA's own, and Darner calls
 /// it past NGX.
 fn beside(program: &Path) -> Option<PathBuf> {
-    [program.join(LIBRARY), program.join("dlss5-compat").join(LIBRARY)].into_iter().find(|p| darner_s(p))
+    [program.join(LIBRARY), program.join("dlss5-compat").join(LIBRARY), program.join("dlss-nr-compat").join(LIBRARY)]
+        .into_iter().find(|p| darner_s(p))
 }
 
 fn darner_s(file: &Path) -> bool {
     std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() == neural_direct::SIZE)
+}
+
+/// The launcher keeps the compatibility package separate from the signed NVIDIA files.
+/// Never add its directory to the general DLL search path.
+fn launcher_compat<'a>(dlss: Option<&'a Path>, executable: Option<&'a Path>) -> impl Iterator<Item = PathBuf> + 'a {
+    [(dlss, "dlss"), (executable, "bin")].into_iter().filter_map(|(path, name)| {
+        let path = path?;
+        if !path.is_absolute() || !path.file_name()?.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        Some(path.parent()?.join("dlss-nr-compat").join(LIBRARY))
+    })
 }
 
 /// It, wherever it is found.
@@ -587,7 +600,10 @@ fn darners() -> Option<PathBuf> {
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
     // (`darner.exe`, which the player starts, lies in the game's folder; this program in one of its own there.)
     let game = std::env::var_os("DARNER_GAME_DIR").map(PathBuf::from);
-    folders().into_iter().map(|folder| folder.join(LIBRARY)).find(|f| darner_s(f)).or_else(|| [game, program].into_iter().flatten().find_map(|at| beside(&at)))
+    let dlss = std::env::var_os("DARNER_DLSS_PATH").map(PathBuf::from);
+    folders().into_iter().map(|folder| folder.join(LIBRARY)).find(|f| darner_s(f))
+        .or_else(|| launcher_compat(dlss.as_deref(), program.as_deref()).find(|f| darner_s(f)))
+        .or_else(|| [game, program].into_iter().flatten().find_map(|at| beside(&at)))
 }
 
 /// Why the library made nothing, as NGX and the folders have it; `said`: its answer.

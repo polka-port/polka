@@ -7,6 +7,7 @@
 //! Points without one keep what the engine wrote. Of those the engine left out for its budget, water's keep it as well; at glass's the samples have
 //! a neighbour's already. From Darner's `rr/own.rs` (TrustNo1, GPL-3.0-or-later). `POLKA_OWN_RAYS=0`: as the engine writes them.
 use super::super::rays;
+use super::super::recorder::pt_sun::mirror;
 use super::super::records::Says;
 use super::*;
 
@@ -62,6 +63,10 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::even_out`].
     pub(in crate::render) unsafe fn own_rays(&mut self, pipe: Pipe) {
+        if mirror::on() && pipe==Pipe::Compute && clean::on() {
+            // SAFETY: the just completed dispatch still owns its descriptors.
+            unsafe { self.mirror_inputs(pipe) };
+        }
         let Some(filled) = after(self.hashes()[0]).filter(|_| RAW.load(Relaxed) && wanted() && trial() & 1 == 0) else { return };
         static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
         // SAFETY: the caller's.
@@ -87,10 +92,38 @@ impl Recorder {
             let lit = lit.zip(again).filter(|(a, b)| a.id == b.id && a.id != samples.id).ok_or("what the engine writes is not found")?.0;
             fits(&samples, &rays, &lit)?;
             let mut done = Err("there is no list".to_owned());
-            self.aside(&[samples.clone(), rays.clone(), lit.clone()], |list| {
+            // Our own cleaner right behind it, for glass: the layer its rays began at, how far they went, and the camera of the rays.
+            let of = size(&lit);
+            let cleaned = (filled == 0 && clean::on()).then(|| {
+                let pane = glass::look(&held(&TOLD), of, r.space.frames()).ok().flatten()?;
+                let (view, _) = clean::told(of, r.space.frames());
+                Some((pane.layer, Some(pane.far).filter(|far| size(far) == of), view?))
+            });
+            let mut all = vec![samples.clone(), rays.clone(), lit.clone()];
+            if let Some(Some((layer, far, _))) = &cleaned {
+                all.push(layer.clone());
+                all.extend(far.clone());
+            }
+            let lighting = if mirror::on() && pipe==Pipe::Compute {
+                if let Some(Some((layer,Some(far),_)))=&cleaned {
+                    self.mirror_plan(layer,far,&rays,&lit,&mut all).inspect_err(|why|mirror::failed(why)).ok()
+                } else {None}
+            } else {None};
+            let mut clean = Ok(());
+            self.aside(&all, |list| {
                 rays::barrier(list);
                 done = record(&r.device, list, &samples, &rays, &lit, filled);
+                if let (Ok(()), Some(Some((layer, far, view)))) = (&done, &cleaned) {
+                    let c = clean::Clean { lit: &lit, rays: &rays, surface: clean::Surface::Glass { layer }, far: far.as_deref(), view: *view, frame: r.space.frames() };
+                    if let Some(job)=&lighting {job.record(r,list,&lit);}
+                    clean = clean::record(r, list, &c);
+                }
             });
+            if let Err(why) = clean {
+                clean::failed(&why);
+            } else if let Some(None) = cleaned {
+                clean::failed("glass: its layer or the camera of the rays is not found");
+            }
             done
         }
     }

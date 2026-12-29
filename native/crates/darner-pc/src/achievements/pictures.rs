@@ -1,5 +1,5 @@
 //! The page's pictures, one an achievement, and what lies behind them: built into the program (`build.rs`, from a folder outside the
-//! repository) or read from Darner's folder (`%LOCALAPPDATA%\darner\Achievements\icons\<number>.png`, `background.png` beside it). Windows
+//! repository) or read from the player's folder, then Darner's (`%LOCALAPPDATA%\darner\Achievements\icons\<number>.png`, `background.png` beside it). Windows
 //! decodes them. (Darner's `achievements/icons.rs`, GPL-3.0-or-later.)
 
 use std::path::Path;
@@ -11,13 +11,15 @@ pub(super) const SIZE: u32 = crate::panels::awards::ICON_SIDE;
 
 /// The pictures, by index (id - 1): built in first, then the folder.
 pub(super) fn load() -> Vec<Option<Vec<u8>>> {
-    let folder = super::file().map(|f| f.with_file_name("icons"));
+    let folders = [super::file(), super::legacy()].map(|f| f.map(|f| f.with_file_name("icons")));
     let mut found = 0;
     let icons: Vec<Option<Vec<u8>>> = (0..super::WORTH.len())
         .map(|i| {
             let picture = EMBEDDED[i].and_then(|bytes| decode(Source::Bytes(bytes)).ok()).or_else(|| {
-                let path = folder.as_ref()?.join(format!("{}.png", i + 1));
-                path.is_file().then(|| decode(Source::File(&path)).ok()).flatten()
+                folders.iter().flatten().find_map(|folder| {
+                    let path = folder.join(format!("{}.png", i + 1));
+                    path.is_file().then(|| decode(Source::File(&path)).ok()).flatten()
+                })
             });
             found += usize::from(picture.is_some());
             picture
@@ -30,8 +32,10 @@ pub(super) fn load() -> Vec<Option<Vec<u8>>> {
 /// The page's background, as width, height and BGR pixels: built in first, then the file.
 pub(super) fn background() -> Option<(u32, u32, Vec<u8>)> {
     let picture = EMBEDDED_BACKGROUND.and_then(|bytes| decode_sized(Source::Bytes(bytes), None).ok()).or_else(|| {
-        let path = super::file()?.with_file_name("background.png");
-        path.is_file().then(|| decode_sized(Source::File(&path), None).ok()).flatten()
+        [super::file(), super::legacy()].into_iter().flatten().find_map(|f| {
+            let path = f.with_file_name("background.png");
+            path.is_file().then(|| decode_sized(Source::File(&path), None).ok()).flatten()
+        })
     });
     let Some((w, h, bgra)) = picture else {
         tracing::info!("achievements: no background picture (a gradient instead)");

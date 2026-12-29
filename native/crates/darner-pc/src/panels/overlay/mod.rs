@@ -9,7 +9,7 @@ mod draw;
 pub(super) mod line;
 mod look;
 mod small;
-mod specs;
+pub(super) mod specs;
 mod stats;
 mod temps;
 

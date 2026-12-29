@@ -266,6 +266,13 @@ impl Field {
         (b.taken, b.backed * BLOCK)
     }
 
+    /// Address space, physical blocks and pending releases. Several generations
+    /// of a piece handed out by the engine can share the same physical blocks.
+    pub(super) fn pressure(&self) -> (u64, u64, usize) {
+        let b = self.lock();
+        (b.taken, b.backed * BLOCK, b.leaving.len())
+    }
+
     /// The buffer itself, for copies.
     pub(super) fn resource(&self) -> &ID3D12Resource {
         &self.resource

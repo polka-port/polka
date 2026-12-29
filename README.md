@@ -1,22 +1,24 @@
 # Polka
 
-Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
-through a renderer written for it. There is no translation layer in between.
+Polka is an independent Windows compatibility project. The game runs its x86-64 code on the CPU.
+Polka handles console interfaces, translates GPU commands to Direct3D 12 and builds PC shaders locally.
 
-Latest release: [Polka v1.1.8](https://github.com/polka-port/polka/releases/tag/v1.1.8-native).
+Latest release: [Polka v1.2.0](https://github.com/polka-port/polka/releases/tag/v1.2.0-native).
 
 Community: [Fluxer](https://fluxer.gg/9Ef1mNl0).
 
-**No game files are in this repository, and none are in any release.** You need your own copy of the game (console build 1.0.2.1).
+**Bring your own lawfully obtained copy of console build 1.0.2.1.** The release contains the tools and renderer.
+It includes no game executable, assets, saves or generated game shader pack. Do not upload these files to issues or pull requests.
+Polka is unaffiliated with the game publisher and console manufacturer.
 
 ## What is in it
 
-- Native Direct3D 12 renderer: the game's draws, shaders and ray structures go to the card directly.
+- Direct3D 12 renderer with hardware ray tracing.
 - NVIDIA DLSS (DLAA and upscaling), Ray Reconstruction, DLSS frame generation up to 4x, Reflex and Frame Warp.
 - Settings menu (F10), speed panel (F9: off, compact, full) and notices (F11 dismisses one).
   The full speed panel also says how the picture is made (resolution, DLAA or upscaling, Ray Reconstruction, frame generation, Reflex)
   and how the card's memory stands.
-- Trees and plants at the game's own distance, with sharper textures. `POLKA_TREE_DISTANCE=2` and `POLKA_TREE_DETAIL=10` draw them farther, for some speed.
+- Tree detail and fade distances use the performance defaults. Explicit overrides take priority.
 - Raw reflections for Ray Reconstruction: a ray for every pixel, mirrored light as bright as the engine makes it, and glass.
 - Mouse and keyboard, Xbox and PlayStation controllers.
 
@@ -24,8 +26,8 @@ Community: [Fluxer](https://fluxer.gg/9Ef1mNl0).
 
 - **NVIDIA RTX cards only.** Nothing here was written or tried for AMD or Intel cards.
 - Tried on one PC only (Ryzen 7 9800X3D, RTX 5070 Ti, Windows 11). Expect rough edges on anything else.
-- The launcher is new. Its pages for mods, the benchmark and the PC checks come from VODKA's launcher and have not all been gone
-  through for this port yet.
+- The VIrage benchmark is **BETA**. Runs use a temporary copy of save data. Keep your own backup before testing.
+- Some settings and profiles inherited from earlier launchers still need compatibility work.
 - Making the shader pack and the first start were tried on one PC.
 
 ## Starting
@@ -42,7 +44,8 @@ copy of the game:
 
 Settings, the console quality (Series S, Series X, PS5 Pro), saves (with import from another install), key bindings and logs are all
 pages of the launcher. Settings, saves and caches go to `%APPDATA%\app.polka.launcher` unless you choose other folders
-(Settings, Launcher, Folders).
+(Settings, Launcher, Folders). The active profile keeps achievements alongside its save data.
+On upgrade Polka imports missing progress and pins from the old Darner directory. Keep the old files until you verify your progress.
 
 What is in the release:
 
@@ -59,19 +62,27 @@ its own from its owner's game files. `native/docs/MAKING_THE_PACK.md` says how i
 
 ## Building
 
-Rust (the toolchain in `native/`), Node.js, Windows 11, an NVIDIA RTX card.
+Use a Rust toolchain with edition 2024, MSVC, the Windows SDK with DXC, Node.js and npm.
+Build the DLL before the executables. The Windows targets share a Rust crate name.
+Set `DXC` to the compiler path if the SDK is outside its standard folder.
 
 ```
 cd native
-cargo build --release -p darner-native -p darner-pack
+cargo build --locked --release -p darner-native --lib
+cargo build --locked --release -p darner-native -p darner-pack --bin polka-native --bin polka-core --bin make-pack
 
 cd ../launcher
-npm install
-npx tauri build --no-bundle
+npm ci
+npm run build
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml --bin polka-launcher
 ```
 
 The first makes `polka_native.dll`, `polka-native.exe`, `polka-core.exe` and `make-pack.exe` in `native/target/release`; the second
 makes the launcher (`polka-launcher.exe`, which the release calls `Polka.exe`).
+
+Run `python scripts/package.py --out <folder-outside-the-repository>` from the project root to build the Windows ZIP.
+Only the listed programs, README and licence notices enter the archive. The tool checks the contents again after writing.
+The game generates local files on first use. Distribute only the original ZIP.
 
 ## Developer overrides
 
@@ -91,10 +102,10 @@ are taken. `POLKA_LIGHT=off`: bounced light as the game has it. `POLKA_LIGHT=cri
 `POLKA_RAW_FINEST=0`: the game's reflection quality stays as it is while raw reflections are on (they hold it at Ultra, which costs the card more).
 `POLKA_KEEP_RAYS=0`: while reflections are raw the game deals their rays out by its own budget again (fewer rays, faster, reflections
 can come and go). `POLKA_RR_SPECULAR_MOTION=1`: Ray Reconstruction is told again how mirrored things moved (off since rc3: grain on glass
-and metal while moving). `POLKA_PATH_TRACING=1`: the first step of path traced light after VIPT: the game's passes it needs are looked for and written in the
-log; nothing is drawn with them yet. `POLKA_PINS_FOLLOW=1`: markers pinned to the world go along with it in generated pictures (texts on the screen may stand double).
-`POLKA_OWN_WAIT_ALWAYS=0`: without generated pictures the driver waits before a tick again (since v1.1.8 the wait is ours there too).
-`DARNER_PC_RENDER_SWAP=0`: the shaders of `bin\swap` (hand-written ones in the place of translated ones) are left out.
+and metal while moving). Experimental lighting uses `POLKA_PATH_TRACING=1` with `POLKA_PT_TRACE=sun,gi`. The reflection cleaner
+uses `POLKA_OWN_CLEANER=1` with `DARNER_RR=off`. Costs and coverage depend on the scene. `POLKA_PINS_FOLLOW=1`: markers pinned to the world go along with it in generated pictures (texts on the screen may stand double).
+`POLKA_OWN_WAIT_ALWAYS=0`: without generated pictures the driver waits before a tick again (since v1.2.0 the wait is ours there too).
+The release uses the shaders built by `make-pack`. Install in a new directory to avoid inheriting an old `bin\swap` override.
 `POLKA_RAYS_ON_SCREEN=1`: reflections look in the picture first (a little faster, worse mirrors). `POLKA_OWN_RAYS=0`: glass and water without
 the pass that gives each point its own ray. `POLKA_RR_TRIAL=1`: for finding faults: every six seconds one part of what is done for mirrored
 light is left out, and the log says which.
@@ -132,3 +143,6 @@ GPL-3.0-or-later (see `LICENSE`). Polka uses code from these projects under the 
   the profile build switch.
 - **Beer / larp-more-better**: the Ray Reconstruction hand-off ideas.
 - **VIPT** (noasden): the list of the game's lighting passes that the first step of path tracing looks for (`render/pt.rs`).
+- **VIrage** is embedded in the launcher for optional benchmarking. See [source revision](launcher/src-tauri/virage/SOURCE.txt),
+  [licence](launcher/src-tauri/virage/LICENSE) and [third-party notices](launcher/src-tauri/virage/THIRD_PARTY_LICENSES.txt).
+- **Archivo** is distributed under the SIL Open Font License. See [font credit](launcher/public/brand/OFL-PolkaDisplay.txt).

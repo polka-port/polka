@@ -27,6 +27,9 @@ cbuffer Constants : register(b0) {
     float4 old_right;
     float4 old_up;
     float4 old_back;
+#ifdef FUSE_GLASS
+    uint distance_width, distance_height, has_owner;
+#endif
 };
 // What there is besides the surfaces.
 static const uint REACTIVE = 1u;
@@ -41,7 +44,7 @@ static const uint SURFACE = 32u;
 
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
-Texture2D<float4> rough_in : register(t2);
+// t2 remains reserved. Both views use the same facing texture and format in rr::guides.
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float2> hit_in : register(t4);
 Texture2D<uint> owner_in : register(t5);
@@ -308,6 +311,9 @@ float2 mirrored(uint2 p, int2 local, float2 surface, float z, float3 n, float ro
     return lerp(moved, surface, as_surface);
 }
 
+#ifdef FUSE_GLASS
+#include "rr_glass.hlsl"
+#endif
 [numthreads(8, 8, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {
     uint corner = gtid.y * 8u + gtid.x;
@@ -353,7 +359,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
             n = oct24(normal_texel.gba);
             length_squared = dot(n, n);
             n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-            roughness = 1.0 - saturate(rough_in[id.xy].r);
+            roughness = 1.0 - saturate(normal_texel.r);
             float3 x2 = specular * specular;
             specular = x2 * (2.0 - x2);
         }
@@ -444,11 +450,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
     float2 surface = motion_in[id.xy];
     surface = all(isfinite(surface)) && all(abs(surface) <= 65504.0) ? surface : 0.0;
     if (is_unwritten) {
+#ifdef FUSE_GLASS
+        motion_out[id.xy] = surface;
+        if (write_glass(id.xy, float4(0.5, 0.5, 0.5, 1.0))) return;
+#endif
         albedo_out[id.xy] = float4(0.5, 0.5, 0.5, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         hit_out[id.xy] = FAR;
+#ifndef FUSE_GLASS
         motion_out[id.xy] = surface;
+#endif
         return;
     }
 
@@ -523,8 +535,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
             }
         }
     }
+#ifndef FUSE_GLASS
     hit_out[id.xy] = hit_distance;
+#endif
     motion_out[id.xy] = with_neighbours ? mirrored(id.xy, local, surface, z, n, roughness, wet, hit_distance, see_through) : surface;
+#ifdef FUSE_GLASS
+    if (write_glass(id.xy, float4(albedo.rgb, 1.0))) return;
+    hit_out[id.xy] = hit_distance;
+#endif
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
     albedo_out[id.xy] = float4(albedo.rgb, 1.0);
     specular_out[id.xy] = float4(specular, 1.0);

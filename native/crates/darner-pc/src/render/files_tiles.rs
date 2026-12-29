@@ -156,6 +156,10 @@ impl Read<'_> {
 
     /// Lays pieces out in rows: each at its place in `to`. Which of them could be.
     pub(super) fn lay(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8]) -> Vec<bool> {
+        self.lay_staged(pieces, rows, to, None)
+    }
+
+    pub(super) fn lay_staged(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8], staged: Option<(&super::ntc::Staged, u32)>) -> Vec<bool> {
         let whole = self.whole();
         // Of a part of the bytes, one slice at a time as if there were no other: its levels where they lie in this part.
         let mut cut: Option<(u32, Layout)> = None;
@@ -176,6 +180,11 @@ impl Read<'_> {
                 (&cut.as_ref().expect("just made").1, 0)
             };
             let to = to.get_mut(at as usize..(at + r.bytes()) as usize).ok_or("no room")?;
+            if let Some((ntc, format)) = staged
+                && ntc.apply(self, level, slice, format, &r, to)
+            {
+                return Ok(());
+            }
             layout.detile(self.bytes, own, slice, to, r.pitch as usize, r.pitch as usize * r.rows as usize).map_err(|e| format!("{e:?}"))
         };
         pieces.iter().zip(rows).map(|(p, r)| lay(p, r).is_ok()).collect()

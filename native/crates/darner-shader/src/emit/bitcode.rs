@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod fastfp;
+pub(super) mod links;
 pub mod opt;
 mod pairs;
 
@@ -320,6 +321,9 @@ pub(crate) struct Module {
     fast_fp: bool,
     /// Output signature ids whose backward cone stays strict ([`fastfp`]).
     strict_outputs: Vec<u32>,
+    /// Strict operations before removing dead pixel colours. Only the last
+    /// cleanup may set this, when instruction numbers will stay where they are.
+    strict_before_colours: Vec<bool>,
     /// The guarded legacy products ([`Self::note_product`]) and what the program's float class
     /// tests read ([`Self::note_class_input`]).
     products: Vec<u32>,
@@ -462,6 +466,16 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// The `dx.op` code of instruction `i`, if it is such a call.
+    fn dx_code(&self, i: u32) -> Option<i64> {
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.") => {
+                args.first().and_then(|&a| self.int_value(a))
+            }
+            _ => None,
+        }
     }
 
     /// The value of an integer constant; `None` for anything else.

@@ -157,7 +157,8 @@ impl Recorder {
         let r = self.shared();
         // SAFETY: the caller's.
         let Some(at) = (unsafe { self.structure_named(n, i, entry) }) else { return r.rays.nothing };
-        match r.rays.traced(at) {
+        let shadow = rays::keep_shadows() && rays::shadow_view(n, i, entry, self.hashes()[0]);
+        match r.rays.traced_by(at, shadow) {
             Ok(()) => at,
             Err(why) => {
                 if r.rays.on() && !why.is_empty() {

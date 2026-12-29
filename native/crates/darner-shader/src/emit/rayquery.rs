@@ -7,7 +7,7 @@
 //! ```text
 //! ray valid (no NaN among t min, t max, origin, direction; max(t min, 0) <= t max):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
-//!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
+//!     Proceed(q)               (force opaque and skip procedural, otherwise loop)
 //!     hit = CommittedStatus(q) == triangle
 //!     t = CommittedRayT(q)    (when an output gives it)
 //! else: a miss
@@ -186,9 +186,12 @@ impl<'a> Lower<'a> {
         let mask = self.s.m.i32(site.mask);
         emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         self.s.m.terminate(trace, Term::Br(walk));
-        // Every candidate is an opaque triangle: nothing to decide between the steps.
+        // With procedural primitives excluded, force-opaque leaves no candidate
+        // that can return control to the shader. Proceed runs to completion.
+        // Keep the loop for any future site that can expose a candidate.
         let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        let next = if site.flags & sites::FORCE_OPAQUE != 0 { Term::Br(done) } else { Term::CondBr(more, walk, done) };
+        self.s.m.terminate(walk, next);
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);

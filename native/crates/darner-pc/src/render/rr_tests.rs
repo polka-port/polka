@@ -169,12 +169,15 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
 
     // What is mirrored lies as far behind the surface as the ray went, so it moved less; nothing in the sky did. Where no ray went, on what is
     // rough, on what is seen through and on what moved by itself it is the surface.
-    let moved = read(&moved.unwrap(), MOVED_FORMAT, 4);
-    let along = 1.0 / (1.0f32 + 0.1875 * 0.1875 + 0.125 * 0.125).sqrt();
-    let behind = 2.5 * 10.0 / (10.0 + 10.0 * along);
-    assert!((moved(20, 10)[0] - behind).abs() < 2e-3 && moved(20, 10)[1].abs() < 1e-3, "{:?}, {behind}", moved(20, 10));
-    assert!(moved(29, 5)[0].abs() < 1e-3, "{:?}", moved(29, 5));
-    assert_eq!([moved(26, 10)[0], moved(5, 5)[0], moved(5, 0)[0], moved(28, 4)[0]], [2.5, 2.5, 2.5, 6.0]);
+    assert_eq!(moved.is_some(), MOTION.on());
+    if let Some(ref motion) = moved {
+        let moved = read(motion, MOVED_FORMAT, 4);
+        let along = 1.0 / (1.0f32 + 0.1875 * 0.1875 + 0.125 * 0.125).sqrt();
+        let behind = 2.5 * 10.0 / (10.0 + 10.0 * along);
+        assert!((moved(20, 10)[0] - behind).abs() < 2e-3 && moved(20, 10)[1].abs() < 1e-3, "{:?}, {behind}", moved(20, 10));
+        assert!(moved(29, 5)[0].abs() < 1e-3, "{:?}", moved(29, 5));
+        assert_eq!([moved(26, 10)[0], moved(5, 5)[0], moved(5, 0)[0], moved(28, 4)[0]], [2.5, 2.5, 2.5, 6.0]);
+    }
 
     // The spark counts at once and so does glass; the broken number is gone from the picture itself.
     let mask = raw(&mask.unwrap(), MASK_FORMAT, 1);
@@ -287,12 +290,19 @@ fn pictures_it_did_not_make_are_told_together() {
 /// What the program costs at 2560x1440 and whether another one writes the same: `GUIDES` names their sources, the first is the one to compare with.
 /// (Made-up pictures: a dry town, a wet street of which every pixel is traced, and one of which each fourth is.)
 #[test]
-#[ignore = "a measurement; GUIDES=<old.hlsl>;<new.hlsl>"]
+#[ignore = "a measurement; GUIDES=<old.hlsl>;<new.hlsl> or compiled .dxil files"]
 fn what_the_guides_cost() {
     const LARGE: [u32; 2] = [2560, 1440];
     let gpu = Gpu::get().expect("a card");
     let sources = std::env::var("GUIDES").expect("GUIDES");
-    let codes: Vec<_> = sources.split(';').map(|p| (p, super::super::pipelines::tests::compiled("cs_6_6", &std::fs::read_to_string(p).unwrap()).unwrap())).collect();
+    let codes: Vec<_> = sources.split(';').map(|p| {
+        let code = if p.ends_with(".dxil") {
+            std::fs::read(p).expect("compiled guides")
+        } else {
+            super::super::pipelines::tests::compiled("cs_6_6", &std::fs::read_to_string(p).unwrap()).unwrap()
+        };
+        (p, code)
+    }).collect();
     let _one = held(&MAKES);
     let mix = |x: u32, y: u32| {
         let h = (x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca77)).wrapping_mul(0xc2b2_ae3d);

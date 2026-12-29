@@ -39,6 +39,11 @@ struct Opt {
     start: Option<Option<f64>>,
 }
 
+// The engine starts at 30. Use the same PC default on boot, on live reset and in the renderer.
+fn default_rate() -> Option<f64> {
+    (std::env::var("POLKA_CONSOLE_RATE").map_or(true, |v| v.trim() != "1")).then_some(1000.0)
+}
+
 impl Opt {
     fn value(&self) -> Option<f64> {
         self.env.or_else(|| self.pick.map(|i| self.def.choices[i].value))
@@ -47,6 +52,9 @@ impl Opt {
     /// What the engine gets of it in this run. `moved`: the picture is to be moved by parts of a pixel ([`picture_moves`]).
     fn given(&self, moved: bool) -> Option<f64> {
         let v = self.start.unwrap_or_else(|| self.value());
+        if self.def.key == "frame_rate" {
+            return v.or_else(default_rate);
+        }
         if moved && v == Some(0.0) && self.def.key == "taa" {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -333,7 +341,7 @@ fn tell(o: &Opt) {
     let value = o.value();
     match o.def.target {
         // (The engine counts its time by the field; how long a frame really takes is the renderer's.)
-        Target::Field { .. } if o.def.key == "frame_rate" => crate::render::frames::limit(value.map(|v| v.round() as u32)),
+        Target::Field { .. } if o.def.key == "frame_rate" => crate::render::frames::limit(o.given(false).map(|v| v.round() as u32)),
         Target::DisplayMode => crate::system::window::covers(value != Some(0.0)),
         Target::HudPlacement => crate::render::laid::set_radar_at_edge(value == Some(1.0)),
         Target::HudScale => crate::render::laid::set_radar_scale(value.unwrap_or(1.0) as f32),
@@ -474,7 +482,10 @@ pub(crate) fn shown() -> Vec<Shown> {
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: o.def,
-        usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+        usual: o.def.target.layer_default().map(str::to_owned).or_else(|| {
+            let rate = (o.def.key == "frame_rate").then(default_rate).flatten();
+            rate.or(o.own).map(|v| o.text(v))
+        }).unwrap_or_default(),
         pick: o.pick,
         fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
     });
@@ -1129,7 +1140,13 @@ mod tests {
             s.changed.push(key);
         };
         pick(&mut s, "frame_rate", "default");
-        assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = 30", 30.0));
+        let reset = default_rate().unwrap_or(30.0);
+        assert_eq!((turn(&mut s).as_str(), get("frame_rate")), (if reset == 30.0 { "frame_rate = 30" } else { "frame_rate = unlimited" }, reset));
+        for (text, want) in [("30", 30.), ("40", 40.), ("60", 60.), ("unlimited", 1000.), ("default", reset)] {
+            pick(&mut s, "frame_rate", text);
+            turn(&mut s);
+            assert_eq!(get("frame_rate"), want);
+        }
         // How far things are drawn is three fields, except what the player has set by itself.
         pick(&mut s, "draw_distance", "50%");
         pick(&mut s, "small_cull_threshold", "4");
@@ -1164,7 +1181,7 @@ mod tests {
             unsafe { applying(s, block) };
             [get("rt_local_shadows"), get("reflection_quality"), get("frame_rate")]
         };
-        assert_eq!(turn(&mut s), [1.0, 3.0, 30.0]);
+        assert_eq!(turn(&mut s), [1.0, 3.0, default_rate().unwrap_or(30.0)]);
         for (key, text) in [("rt_local_shadows", "3"), ("reflection_quality", "0"), ("frame_rate", "60")] {
             let o = opt(&mut s.opts, key);
             o.pick = choice(o.def, text).unwrap();

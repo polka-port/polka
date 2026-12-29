@@ -105,6 +105,26 @@ pub mod moon_pack {
     use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
     pub(super) static MODE: AtomicU8 = AtomicU8::new(0);
     pub(super) static CHANGED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    pub(super) static SHIFTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub(super) static SHORTENED: AtomicU64 = AtomicU64::new(0);
+    /// Enable shorter integer shifts before starting any workers.
+    pub fn short_shifts(on: bool) {
+        SHIFTS.store(on, Relaxed);
+    }
+    /// Counts rewrites, including retries.
+    pub fn shortened_shifts() -> u64 {
+        SHORTENED.load(Relaxed)
+    }
+    pub(super) static MASKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub(super) static FOLDED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    /// Set once before the pack workers start.
+    pub fn mask_chains(on: bool) {
+        MASKS.store(on, Relaxed);
+    }
+    /// Rewrites during translation, including retries. These are not final instruction counts.
+    pub fn folded_masks() -> [u64; 2] {
+        [FOLDED[0].load(Relaxed), FOLDED[1].load(Relaxed)]
+    }
     /// Whether loads, and whether arithmetic, are put off to their first use in the programs listed.
     pub fn configure(loads: bool, arithmetic: bool, sink: bool) {
         MODE.store(u8::from(loads) | (u8::from(arithmetic) << 1) | (u8::from(sink) << 2), Relaxed);
@@ -118,11 +138,13 @@ pub mod moon_pack {
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
+pub use by_hash::trial_profile;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
 pub mod handed;
+pub mod pair_pack;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -143,7 +165,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
-pub use lower::{with_rooted, with_tables,
+pub use lower::{with_agreed_branches, with_rooted, with_tables,
     host_amd, host_float_bits, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave,
     set_host_nvidia, set_host_ray_queries,
 };
@@ -370,8 +392,16 @@ pub(crate) mod polka {
     pub(crate) static ROAD_NORMALS: Switch = Switch::new("POLKA_ROAD_NORMALS");
     /// Rows of the tables' constant buffers that the driver does not know in graphics programs (`Lower::rooted_row_zero` in `lower.rs`).
     pub(crate) static UNKNOWN_ROWS: Switch = Switch::new("POLKA_UNKNOWN_ROWS");
+    /// The programs ahead of the pixel program (mesh, vertex) read those rows where the code names them (`Lower::rooted_row_zero`): only
+    /// with `POLKA_KNOWN_ROWS_AHEAD=1`, until a drive has shown the picture and the time with it.
+    pub(crate) fn known_rows_ahead() -> bool {
+        static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| std::env::var("POLKA_KNOWN_ROWS_AHEAD").is_ok_and(|v| v.trim() == "1"))
+    }
     /// Mesh programs in groups of one host wave (`shader.rs`, `fold_mesh`).
     pub(crate) static FOLD_MESH: Switch = Switch::new("POLKA_FOLD_MESH");
+    /// A mesh group of an instance the game hides says no counts and writes nothing (`bitcode/opt/lean/hidden.rs`).
+    pub(crate) static MESH_HIDDEN: Switch = Switch::new("POLKA_MESH_HIDDEN");
     /// Reads of compute programs made where they are first sure to be needed (`bitcode/opt/lean/early.rs`): only with `POLKA_EARLY_READS=1`. The
     /// one time a pack with it was played (12-24, with `POLKA_RAY_STANDS` new as well) the card was lost; why is not known.
     pub(crate) fn early_reads() -> bool {
@@ -547,15 +577,37 @@ thread_local! {
 /// the host those counts; any other, and every one with `0`, the declared maxima
 /// ([`meshexact`]). The console draws the program's counts alone, so the picture is the same.
 /// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
-/// Not in the pack's programs ([`lean`]): with the maxima, said at the start, they can run in groups of one host wave
-/// (`bitcode::opt::lean`, `lean_fold_mesh`), which counts known halfway through rule out.
+/// The pack usually starts with the maxima so its inner loop can run in one
+/// host wave. With POLKA_MESH_PACK_COUNTS=1 use the same group-wide proof
+/// for the pack as for other programs. With POLKA_MESH_COMPACT_ROUNDS=1
+/// a count computed later can also move ahead of the folded loop if its
+/// inputs and output slots pass the checks in lean/rounds.rs.
 pub(crate) fn mesh_exact() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_MESH_EXACT.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !lean() && *ON.get_or_init(|| on_by_default(std::env::var("DARNER_MESH_EXACT").ok().as_deref()))
+    static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let pack = lean();
+    let trial = pack && *PACK.get_or_init(|| std::env::var("POLKA_MESH_PACK_COUNTS").is_ok_and(|v| v.trim() == "1"));
+    let allowed = *ON.get_or_init(|| on_by_default(std::env::var("DARNER_MESH_EXACT").ok().as_deref()));
+    use_mesh_counts(pack, trial, allowed)
+}
+
+fn use_mesh_counts(pack: bool, trial: bool, allowed: bool) -> bool {
+    allowed && (!pack || trial)
+}
+
+#[test]
+fn pack_counts_are_opt_in_and_obey_the_override() {
+    for trial in [false, true] {
+        for pack in [false, true] {
+            assert!(!use_mesh_counts(pack, trial, false));
+        }
+        assert!(use_mesh_counts(false, trial, true));
+        assert_eq!(use_mesh_counts(true, trial, true), trial);
+    }
 }
 
 /// `DARNER_SHADER_NONUNIFORM_HELPER` (#1118): whether a pixel program's heap handle whose

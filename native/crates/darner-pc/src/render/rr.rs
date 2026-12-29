@@ -21,12 +21,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::engine::Pipe;
 use super::layouts::Bound;
-use super::passes::{Is, Pass, Seen, plain, texture, turn};
+use super::passes::{Is, Pass, Seen, plain, texture, turn, turn_many};
 use super::recorder::{Recorder, Renderer};
 use super::records::Says;
 use super::textures::Tex;
 use crate::title::get;
 
+mod clean;
 mod energy;
 mod glass;
 mod own;
@@ -120,6 +121,15 @@ pub(super) fn offered(there: bool, why: &str) {
     } else {
         tracing::info!("Ray Reconstruction: not to be had ({why})");
     }
+}
+
+/// Whether our own cleaner for raw reflections is asked for ([`clean`]), and whether it is at work.
+pub(super) fn cleaner_asked() -> bool {
+    clean::asked()
+}
+
+pub(super) fn cleaning() -> bool {
+    clean::on()
 }
 
 /// Whether it is to make the pictures.
@@ -360,6 +370,15 @@ struct Told {
 }
 
 static TOLD: Mutex<Told> = Mutex::new(Told { surfaces: VecDeque::new(), cameras: VecDeque::new(), mirrored: VecDeque::new(), water: None, glass: None });
+
+/// Camera-relative PT positions must use the actual eye for this frame.
+/// A stale eye would put old light on the wrong surface during movement.
+pub(super) fn eye_for_light(frame: u64) -> Option<[f32;3]> {
+    let told = held(&TOLD);
+    told.cameras.iter().rev()
+        .find(|c| c.frame == frame && c.size == [2560,1440])
+        .map(|c| c.view.eye)
+}
 
 fn keep<T>(all: &mut VecDeque<T>, one: T) {
     if all.len() >= 32 {
@@ -682,6 +701,9 @@ pub(super) fn refused() {
 // ---- The shape it takes ---------------------------------------------------------------------------------------------------------------------
 
 const PROGRAM: &[u8] = include_bytes!("../../shaders/guides.dxil");
+static FUSE_GLASS: super::switched::Switch =
+    super::switched::Switch::for_trying("POLKA_FUSE_GLASS", "the guides for Ray Reconstruction and what glass adds to them are made in one dispatch");
+const FUSED: &[u8] = include_bytes!("../../shaders/guides_glass.dxil");
 const WORDS: usize = 36;
 const READS: u32 = 14;
 const WRITES: u32 = 8;
@@ -757,7 +779,9 @@ pub(super) fn mask_format(mask: &Tex, render: [u32; 2]) -> Option<DXGI_FORMAT> {
 
 #[derive(Default)]
 struct Made {
+    used: Option<Instant>,
     pass: Option<Pass>,
+    fused: Option<Result<Pass, String>>,
     guides: Option<([u32; 2], Guides)>,
     /// The depth the mirrored rays began at, as large as the guides.
     reflector: Option<ID3D12Resource>,
@@ -820,14 +844,33 @@ fn read_and_written(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 
 /// The surfaces of the picture made last, if they were wanted.
 pub(super) fn last_kinds() -> Option<ID3D12Resource> {
-    held(&MADE).as_ref()?.guides.as_ref()?.1.kinds.clone()
+    let mut made = held(&MADE);
+    let all = made.as_mut()?;
+    all.used = Some(Instant::now());
+    all.guides.as_ref()?.1.kinds.clone()
+}
+
+/// The card has finished all lists begun at or before this time. The old
+/// guides may still be needed even after a change of size or upscaler.
+pub(super) fn retire(before: Instant) {
+    {
+        let mut made = held(&MADE);
+        if let Some(all) = made.as_mut() {
+            all.left.retain(|(when, _)| *when > before);
+            if !on() && all.left.is_empty() && all.used.is_some_and(|when| when <= before) {
+                *made = None;
+                tracing::info!("Ray Reconstruction: released inactive guides");
+            }
+        }
+    }
+    clean::retire(before);
 }
 
 /// Records what makes the guides of what was found, whose textures are at home. The guides are too, before and after.
 pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found, with: &With, render: [u32; 2]) -> Result<Guides, String> {
     let mut all = held(&MADE);
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    all.used = Some(Instant::now());
     if all.guides.as_ref().is_some_and(|(of, _)| *of != render) {
         all.left.extend(all.guides.take().map(|(_, g)| (Instant::now(), g.all().chain(&g.round).cloned().collect())));
         all.left.extend(all.reflector.take().map(|r| (Instant::now(), vec![r])));
@@ -927,11 +970,53 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     let before = with.before.as_ref().filter(|_| found.sure && guides.moved.is_some());
     let words = words(render, &found.view, far.is_some(), flags, with.scale, before);
     let turned = || guides.all().chain(Some(&with.picture.resource).filter(|_| in_place));
-    turned().for_each(|g| turn(list, g, Is::Home, Is::Written));
-    pass.run_some(device, list, &words, &reads, &writes, render.map(|s| s.div_ceil(8)));
-    if let (Some(pane), Some(reflector)) = (&found.glass, &all.reflector) {
+    turn_many(list, turned(), Is::Home, Is::Written);
+    let groups = render.map(|s| s.div_ceil(8));
+    // Glass only reads the diffuse guide of its own pixel. The fused shader rounds that
+    // value through half, keeps the original motion calculation and writes the final guides.
+    let fused = if FUSE_GLASS.on()
+        && let (Some(pane), Some(reflector)) = (&found.glass, &all.reflector)
+    {
+        let extra = [
+            Some((&pane.layer.resource, DXGI_FORMAT_R32G32_UINT)),
+            Some((&pane.far.resource, DXGI_FORMAT_R16G16_FLOAT)),
+            pane.whose.as_ref().map(|w| (&w.resource, DXGI_FORMAT_R32_UINT)),
+        ];
+        let alias = extra.iter().flatten().any(|(r, _)| writes.iter().any(|(w, _)| *w == Some(*r)));
+        if !alias && let Ok(combined) = all.fused.get_or_insert_with(|| {
+            let made = Pass::new(device, FUSED, WORDS as u32 + 3, READS + 3, WRITES + 1);
+            match &made {
+                Ok(_) => tracing::info!("Ray Reconstruction: combined glass and surface guides"),
+                Err(e) => tracing::warn!("Ray Reconstruction: keeping separate glass pass: {e}"),
+            }
+            made
+        }) {
+            let [w, h] = size(&pane.far);
+            let mut params = [0; WORDS + 3];
+            params[..WORDS].copy_from_slice(&words);
+            params[WORDS..].copy_from_slice(&[w, h, pane.whose.is_some().into()]);
+            let mut inputs = [None; READS as usize + 3];
+            inputs[..reads.len()].copy_from_slice(&reads);
+            inputs[reads.len()..].copy_from_slice(&extra);
+            let mut outputs = [(Some(reflector), glass::DEPTH); WRITES as usize + 1];
+            outputs[..writes.len()].copy_from_slice(&writes);
+            turn(list, reflector, Is::Home, Is::Written);
+            combined.run_some(device, list, &params, &inputs, &outputs, groups);
+            turn(list, reflector, Is::Written, Is::Home);
+            has("glass");
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !fused {
+        pass.run_some(device, list, &words, &reads, &writes, groups);
+    }
+    if !fused && let (Some(pane), Some(reflector)) = (&found.glass, &all.reflector) {
         // (They are read again where glass stands.)
-        guides.surfaces.iter().for_each(|g| turn(list, g, Is::Written, Is::Written));
+        turn_many(list, guides.surfaces.iter(), Is::Written, Is::Written);
         turn(list, reflector, Is::Home, Is::Written);
         let depth = (&found.depth.resource, DXGI_FORMAT(depth as i32));
         match glass::record(device, list, pane, &found.view, depth, &guides.surfaces, reflector, render) {
@@ -940,7 +1025,7 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         }
         turn(list, reflector, Is::Written, Is::Home);
     }
-    turned().for_each(|g| turn(list, g, Is::Written, Is::Home));
+    turn_many(list, turned(), Is::Written, Is::Home);
     Ok(guides.clone())
 }
 

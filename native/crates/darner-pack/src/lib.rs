@@ -19,6 +19,8 @@ pub mod bindings;
 #[cfg(all(test, windows))]
 mod cost;
 mod ours;
+mod packed;
+pub use packed::PAIRED;
 
 /// The compiler that made our own programs, as it says its version (`build.rs`).
 pub const DXC: &str = env!("DARNER_PACK_DXC");
@@ -81,7 +83,7 @@ pub struct Made {
     pub code: Vec<u8>,
     /// It is one we wrote.
     pub ours: bool,
-    /// Its form: [`USUAL`] or [`JOINED`].
+    /// Usual, joined for signature limits, or a validated pair for the same two original stages.
     pub form: u8,
 }
 
@@ -156,6 +158,12 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     })
 }
 
+/// Programs in which the two halves of a console wave go by one answer where they load for themselves what a branch asks and wait for each other
+/// behind it (`emit::with_agreed_branches`): the shadow mask builders, which go through the list of lights. The title's processor writes one of two
+/// such lists while the card may still read the other, and a half that found another number there than its other half left that waiting for good.
+const AGREED: [u64; 5] =
+    [0x0a5e_cfee_6b79_e13b, 0x12b0_005a_30bc_18a9, 0x2889_c213_28c6_9e58, 0x888a_f37a_584a_cf98, 0xbc76_c37f_9fa3_672b];
+
 /// Runs `f` with what a program names at fixed places of its tables in the root signature, or with all of it behind the tables' lists: the
 /// renderer serves both.
 fn bound<R>(rooted: bool, f: impl FnOnce() -> R) -> R {
@@ -171,7 +179,7 @@ pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
     };
     let translated = |quad: bool, rooted: bool| {
         let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-        guarded(|| bound(rooted, made).map_err(|e| e.to_string()))
+        emit::with_agreed_branches(AGREED.contains(&hash), || guarded(|| bound(rooted, made).map_err(|e| e.to_string())))
     };
     let whole = |stage| -> Result<Made, Missing> {
         let made = || -> Result<Made, String> {
@@ -324,8 +332,15 @@ struct Pack {
 impl Pack {
     fn open(work: &Path, card: Card) -> std::io::Result<Self> {
         let open = |path: &Path| File::options().read(true).write(true).create(true).truncate(false).open(path);
-        let path = work.join(format!("programs-{card}"));
-        let (mut file, mut journal) = (open(&path)?, open(&work.join(format!("list-{card}")))?);
+        // A resumed translation must use the same set of hand-written programs.
+        let suffix = match (card.nvidia && ours::second_fog_lists(), card.nvidia && ours::pad_light()) {
+            (false, false) => "",
+            (true, false) => ".fog",
+            (false, true) => ".padded",
+            (true, true) => ".fog.padded",
+        };
+        let path = work.join(format!("programs-{card}{suffix}"));
+        let (mut file, mut journal) = (open(&path)?, open(&work.join(format!("list-{card}{suffix}")))?);
         let mut rows = Vec::new();
         journal.read_to_end(&mut rows)?;
         let len = file.metadata()?.len();
@@ -498,6 +513,24 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     check: Check<'_>,
     tell: &dyn Fn(u64, u64),
 ) -> Result<Went, String> {
+    make_with_pairs(containers, card, work, out, threads, check, tell, None)
+}
+
+/// A list of original hash pairs is optional. The caller must supply DXIL validation for these forms.
+#[allow(clippy::too_many_arguments)]
+pub fn make_with_pairs<C: AsRef<[u8]> + Sync>(
+    containers: &[(u64, C)],
+    card: Card,
+    work: &Path,
+    out: &Path,
+    threads: usize,
+    check: Check<'_>,
+    tell: &dyn Fn(u64, u64),
+    requested: Option<(&Path, emit::pair_pack::Form)>,
+) -> Result<Went, String> {
+    if requested.is_some() && (!card.nvidia || card.lanes != 32) {
+        return Err("mesh pairs require the NVIDIA pack".into());
+    }
     set_card(card);
     let of = |e: std::io::Error| format!("{}: {e}", out.display());
     let mut seen = HashSet::new();
@@ -559,6 +592,9 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         all = each(halves.len(), threads, &half, &|done| tell(from + (total - from) * done as u64 / halves.len().max(1) as u64, total));
     }
 
+    if let Some((path, form)) = requested && all.is_ok() && hold().failed.is_none() {
+        packed::add(path, form, &containers, &state, check, threads)?;
+    }
     let State { pack, mut went, failed, .. } = state.into_inner().unwrap_or_else(|e| e.into_inner());
     all.and(failed.map_or(Ok(()), Err)).and_then(|()| pack.finish(out)).map_err(of)?;
     tell(total, total);

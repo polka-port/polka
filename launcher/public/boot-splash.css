@@ -1,6 +1,14 @@
+@font-face {
+  font-family: "Polka Display";
+  src: url(/brand/polka-display-black.woff2) format("woff2");
+  font-weight: 900;
+  font-style: normal;
+  font-display: block;
+}
+
 html, body {
   margin: 0;
-  background: #0c0b0a;
+  background: #0d0e12;
 }
 
 .boot-splash {
@@ -9,7 +17,7 @@ html, body {
   z-index: 9999;
   display: grid;
   place-items: center;
-  background: linear-gradient(180deg, var(--bg-elevated, #141210), var(--bg, #0c0b0a) 55%);
+  background: linear-gradient(180deg, var(--bg-elevated, #15171c), var(--bg, #0d0e12) 55%);
   opacity: 1;
 }
 
@@ -22,22 +30,41 @@ html, body {
   pointer-events: none;
 }
 
-.boot-splash-mark {
+.boot-field {
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(#3a4050 3px, transparent 3.5px);
+  background-size: 36px 36px;
+  opacity: 0.22;
+}
+.boot-mark {
+  position: relative;
+  width: 108px;
+  height: 180px;
+}
+.boot-g {
+  position: absolute;
+  width: 30px;
+  height: 30px;
+  animation: polka-gather 1.2s ease-out backwards;
+}
+.boot-g i {
   display: block;
-  width: 124px;
-  height: 124px;
-  aspect-ratio: 360 / 363;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  animation: polka-idle 2.6s infinite;
 }
-
-.boot-splash-word {
-  font: italic 900 34px/1 Archivo, system-ui, sans-serif;
-  letter-spacing: 0.04em;
-  color: var(--fg, #f5f2ee);
+@keyframes polka-gather {
+  0%, 16% { transform: translate(var(--x), var(--y)) scale(0.2); filter: grayscale(1) brightness(0.5); }
+  36% { transform: translate(var(--x), var(--y)) scale(0.56); filter: grayscale(0) brightness(1); animation-timing-function: cubic-bezier(0.7, 0, 0.15, 1); }
+  100% { transform: translate(0, 0) scale(1); filter: grayscale(0) brightness(1); }
 }
-
-@media (prefers-reduced-motion: no-preference) {
-  .boot-splash:not(.is-playing) .dawn-sky,
-  .boot-splash:not(.is-playing) .boot-splash-word {
-    opacity: 0;
-  }
+@keyframes polka-idle {
+  0%, 100% { transform: scale(1); opacity: 1; animation-timing-function: ease-out; }
+  25% { transform: scale(1.12); opacity: 1; animation-timing-function: ease-in-out; }
+  75% { transform: scale(0.86); opacity: 0.76; animation-timing-function: ease-in; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .boot-g, .boot-g i { animation: none; }
 }

@@ -36,6 +36,7 @@ const NOT_EMPTY: &str = "The data folder in use already has saves. Nothing was i
 
 enum Reason {
     Manual,
+    Benchmark,
     Import(String),
     Restore,
     Update(String),
@@ -45,6 +46,7 @@ impl Reason {
     fn description(&self) -> String {
         match self {
             Self::Manual => "Manual backup".into(),
+            Self::Benchmark => "Before VIrage benchmark".into(),
             Self::Import(source) => format!("Before import from {source}"),
             Self::Restore => "Before restore".into(),
             Self::Update(version) => format!("Before update to v{version}"),
@@ -376,6 +378,33 @@ fn validate_staged_saves(saves: &Path) -> Result<()> {
         unusable.join(", ")
     );
     Ok(())
+}
+
+/// One restorable snapshot per VIrage series. Every pass reads its own copy,
+/// so a write in warmup cannot change the next pass or the player's save.
+pub(crate) struct BenchmarkSaves(Option<backup::Backup>);
+
+impl BenchmarkSaves {
+    pub(crate) fn snapshot(data: &Path) -> Result<Self> {
+        let title = data.join(TITLE);
+        let saves = title.join("saves");
+        if !regular_directory(&saves)? || fs::read_dir(&saves)?.next().transpose()?.is_none() {
+            return Ok(Self(None));
+        }
+        let backup = backup::snapshot(&title, Reason::Benchmark)
+            .map_err(|e| backup::full_drive(e, data))
+            .context("Backing up saves before VIrage")?;
+        Ok(Self(Some(backup)))
+    }
+
+    /// The temporary title directory has already received its settings.
+    pub(crate) fn seed(&self, data: &Path) -> Result<()> {
+        if let Some(backup) = &self.0 {
+            copy_tree(&backup.path, &data.join(TITLE).join("saves"))
+                .context("Preparing the private saves for VIrage")?;
+        }
+        Ok(())
+    }
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
@@ -744,6 +773,43 @@ mod tests {
     fn write(path: &Path, bytes: &[u8]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn benchmark_repeats_start_from_one_restorable_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let title = root.path().join(TITLE);
+        let slot = Path::new(PLAYED).join("SARC0001/save");
+        write(&title.join(&slot), b"original");
+        let saved = BenchmarkSaves::snapshot(root.path()).unwrap();
+        for _ in 0..3 {
+            let run = tempfile::tempdir().unwrap();
+            fs::create_dir(run.path().join(TITLE)).unwrap();
+            saved.seed(run.path()).unwrap();
+            let copy = run.path().join(TITLE).join(&slot);
+            assert_eq!(fs::read(&copy).unwrap(), b"original");
+            fs::write(copy, b"autosave").unwrap();
+        }
+        assert_eq!(fs::read(title.join(&slot)).unwrap(), b"original");
+        let backups = backup::list(&title).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].reason, "Before VIrage benchmark");
+        let source = backups[0].path.join(slot.strip_prefix("saves").unwrap());
+        assert_eq!(fs::read(source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn benchmark_handles_a_fresh_profile_but_refuses_malformed_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let title = root.path().join(TITLE);
+        fs::create_dir(&title).unwrap();
+        assert!(BenchmarkSaves::snapshot(root.path()).unwrap().0.is_none());
+        fs::create_dir(title.join("saves")).unwrap();
+        assert!(BenchmarkSaves::snapshot(root.path()).unwrap().0.is_none());
+        fs::remove_dir(title.join("saves")).unwrap();
+        fs::write(title.join("saves"), b"wrong type").unwrap();
+        assert!(BenchmarkSaves::snapshot(root.path()).is_err());
+        assert!(backup::list(&title).unwrap().is_empty());
     }
 
     fn assert_unchanged(title: &Path) {

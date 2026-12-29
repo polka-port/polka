@@ -281,6 +281,8 @@ struct Taken {
     /// One of instances: in which frame it was built last (`None`: it is no such one), and the last one in which rays were sent through it by its address.
     top: Option<u64>,
     traced: Option<u64>,
+    /// A contact scene named by one of the two distant-shadow programs.
+    shadow: bool,
     /// Something went that it may name, as no rays went through it for some frames, or as too much was kept for its sake ([`HELD`]): none do until it is
     /// built again.
     past: bool,
@@ -288,6 +290,133 @@ struct Taken {
 
 /// So many bytes of structures that were given back are kept for the sake of older ones of instances, which may name them.
 const HELD: u64 = 256 << 20;
+
+pub(super) fn shadow_view(n: usize, table: usize, entry: u32, compute: Option<u64>) -> bool {
+    (n, table, entry) == (1, 1, 5) && matches!(compute, Some(0xe8c9_6235_8d86_2e3f | 0xafee_a48b_bb99_13ad))
+}
+
+fn shadow_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("POLKA_SHADOW_KEEP").unwrap_or_default().trim() {
+        "1" => 1,
+        "backed" => 2,
+        _ => 0,
+    })
+}
+
+pub(super) fn keep_shadows() -> bool {
+    shadow_mode() != 0
+}
+
+// Both distant-shadow passes use the same contact scene for many frames.
+// Delay releasing a still-live scene only if both address spaces and the
+// card have room. Holding extra memory never revives an old structure.
+fn shadow_room(held: u64, triangle_bytes: u64, structures: (u64, u64), pool: (u64, u64), memory: Option<[u64; 2]>) -> bool {
+    held <= 768 << 20 && triangle_bytes <= 768 << 20
+        && structures.0 <= SPAN / 2 && structures.1 <= SPAN / 2
+        && pool.0 <= POOL / 2 && pool.1 <= POOL / 2
+        && memory.is_some_and(|[used, budget]| budget.saturating_sub(used) >= 2 << 30)
+}
+
+// Field::frame counts each pending release. For pieces the engine deals out
+// again at the same address, the total can exceed even the size of the field.
+// All backed blocks, including the ones still in use, give an upper bound on
+// the memory we could save by letting those pieces go. Also limit queue size
+// and age. Nothing is released out of order, nor is a retired scene restored.
+fn shadow_charge(
+    held: u64, backed: u64, waiting: usize, triangle_waiting: usize, age: u64, by_blocks: bool,
+) -> u64 {
+    if by_blocks && age <= 2048 && waiting <= 32_768 && triangle_waiting <= 32_768 {
+        held.min(backed)
+    } else {
+        held
+    }
+}
+
+fn retire_scene(t: &Taken, until: u64, went: Option<u64>, pressure: bool, spare: bool, now: u64) -> bool {
+    t.top.is_some_and(|top| {
+        let active = t.shadow && t.traced.is_some_and(|last| last.checked_add(1) == Some(now));
+        went.is_some_and(|end| top <= end) || (pressure && top == until && !(spare && active))
+    })
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+
+    #[test]
+    fn shadow_contact_view_is_distinct_from_the_two_far_views() {
+        for hash in [0xe8c9_6235_8d86_2e3f, 0xafee_a48b_bb99_13ad] {
+            assert!(shadow_view(1, 1, 5, Some(hash)));
+            for entry in [1, 3] {
+                assert!(!shadow_view(1, 1, entry, Some(hash)));
+            }
+            assert!(!shadow_view(0, 1, 5, Some(hash)));
+            assert!(!shadow_view(1, 2, 5, Some(hash)));
+        }
+        assert!(!shadow_view(1, 1, 5, None));
+        assert!(!shadow_view(1, 1, 5, Some(0)));
+    }
+
+    #[test]
+    fn a_shadow_scene_is_kept_only_before_any_of_its_memory_goes() {
+        let t = Taken { top: Some(10), shadow: true, traced: Some(29), ..Default::default() };
+        assert!(!retire_scene(&t, 10, None, true, true, 30));
+        assert!(!retire_scene(&t, 10, Some(9), true, true, 30));
+        for end in [10, 11, 30] {
+            assert!(retire_scene(&t, 10, Some(end), true, true, 30));
+            assert!(retire_scene(&t, 10, Some(end), false, true, 30));
+        }
+        assert!(retire_scene(&t, 10, None, true, false, 30));
+        assert!(retire_scene(&t, 10, None, true, true, 31));
+        assert!(retire_scene(&Taken { shadow: false, ..t }, 10, None, true, true, 30));
+        assert!(!retire_scene(&t, 9, None, true, false, 30));
+    }
+
+    #[test]
+    fn ordinary_retirement_keeps_the_original_cutoffs() {
+        for top in [None, Some(9), Some(10), Some(11), Some(20)] {
+            for went in [None, Some(8), Some(9), Some(11), Some(15)] {
+                for held in [0, HELD - 1, HELD, HELD + 1] {
+                    let t = Taken { top, shadow: true, traced: Some(29), ..Default::default() };
+                    let old = top.is_some_and(|frame| went.is_some_and(|end| frame <= end) || held > HELD && frame == 10);
+                    assert_eq!(retire_scene(&t, 10, went, held > HELD, false, 30), old);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_releases_do_not_make_the_same_block_cost_more() {
+        let held = 982 << 20;
+        let blocks = 444 << 20;
+        assert_eq!(shadow_charge(held, blocks, 32768, 32768, 2048, true), blocks);
+        assert_eq!(shadow_charge(held, blocks, 4200, 5000, 400, false), held);
+        assert_eq!(shadow_charge(100, blocks, 1, 1, 1, true), 100);
+        assert_eq!(shadow_charge(held, blocks, 1, 1, 2049, true), held);
+        assert_eq!(shadow_charge(held, blocks, 32769, 1, 1, true), held);
+        assert_eq!(shadow_charge(held, blocks, 1, 32769, 1, true), held);
+        let budget = Some([10 << 30, 13 << 30]);
+        let full = (782 << 20, 769 << 20);
+        let pool = (440 << 20, 492 << 20);
+        assert!(!shadow_room(shadow_charge(held, full.1, 1, 1, 1, true), 300 << 20, full, pool, budget));
+    }
+
+    #[test]
+    fn shadow_room_respects_both_address_spaces_and_the_card_budget() {
+        let room = Some([10 << 30, 12 << 30]);
+        let fits = (SPAN / 2, SPAN / 2);
+        let full = (POOL, POOL);
+        assert!(shadow_room(768 << 20, 768 << 20, fits, fits, room));
+        assert!(!shadow_room(769 << 20, 0, fits, fits, room));
+        assert!(!shadow_room(0, 769 << 20, fits, fits, room));
+        assert!(!shadow_room(0, 0, full, fits, room));
+        assert!(!shadow_room(0, 0, fits, full, room));
+        for budget in [None, Some([1, 0]), Some([(10 << 30) + 1, 12 << 30])] {
+            assert!(!shadow_room(0, 0, fits, fits, budget));
+        }
+    }
+}
 
 /// Frames after which the card is through with a list ([`super::ends`] sees to it).
 const THROUGH: u64 = 4;
@@ -702,6 +831,10 @@ impl Rays {
     /// of instances (the engine's table may name an address where something else has come to lie since), and what it names is still there. Otherwise the card may
     /// never come back from it. (After Fidelity's `rt.rs`, `structure`, and Hustler's.)
     pub(super) fn traced(&self, address: u64) -> Result<(), &'static str> {
+        self.traced_by(address, false)
+    }
+
+    pub(super) fn traced_by(&self, address: u64, shadow: bool) -> Result<(), &'static str> {
         let now = self.frame.load(Relaxed);
         let mut taken = self.taken();
         let t = taken.get_mut(&address.wrapping_sub(self.structures.va)).ok_or("a structure for rays where none has memory")?;
@@ -714,6 +847,7 @@ impl Rays {
         if t.past {
             return Err("a structure for rays that is older than what went");
         }
+        t.shadow = shadow || (t.traced == Some(now) && t.shadow);
         t.traced = Some(now);
         Ok(())
     }
@@ -742,7 +876,7 @@ impl Rays {
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
-        (t.top, t.past) = (top.then_some(now), false);
+        (t.top, t.past, t.shadow) = (top.then_some(now), false, false);
         let place = t.beside.map(|(place, _)| place as u32);
         // (Nobody is an instance of one of instances.)
         let word = self.word(at, t, (!top).then(|| place.unwrap_or(UNKEPT)), now);
@@ -838,10 +972,31 @@ impl Rays {
         });
         let until = Self::until(&taken, now);
         let (held, went) = self.structures.frame(now, until);
-        let went = went.max(self.pool.frame(now, until).1);
+        let (triangles, pool_went) = self.pool.frame(now, until);
+        let went = went.max(pool_went);
         self.counts.held.fetch_max(held, Relaxed);
-        let past = |top: u64| went.is_some_and(|went| top <= went) || held > HELD && top == until;
-        taken.values_mut().filter(|t| t.top.is_some_and(past)).for_each(|t| t.past = true);
+        let pressure = held > HELD;
+        let spare = pressure && keep_shadows() && !super::card::short() && {
+            let (addresses, backed, waiting) = self.structures.pressure();
+            let (places, blocks, side) = self.pool.pressure();
+            let age = now.saturating_sub(until);
+            let charge = shadow_charge(held, backed, waiting, side, age, shadow_mode() == 2);
+            let room = shadow_room(charge, triangles, (addresses, backed), (places, blocks), super::card::memory_used());
+            if shadow_mode() == 2 && (now % 120 == 0 || !room) {
+                tracing::info!(
+                    "shadow pressure frame {now} age {age} queued {waiting}+{side} bytes {held}+{triangles} backed {backed}+{blocks} charge {charge} room {room}"
+                );
+            }
+            room
+        };
+        for t in taken.values_mut() {
+            if !t.past && retire_scene(t, until, went, pressure, spare, now) {
+                t.past = true;
+            } else if spare && !t.past && t.shadow && t.top == Some(until) {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!("shadow contacts kept at frame {now}, {held} bytes of structures and {triangles} beside them"));
+            }
+        }
         drop(taken);
         self.settle(now);
         self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);

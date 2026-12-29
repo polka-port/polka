@@ -14,6 +14,7 @@ pub mod crowds;
 pub mod cutscene_bars;
 mod even_step;
 mod hair;
+mod hotspots;
 pub(crate) mod full_rays;
 mod node_lock;
 mod node_wait;
@@ -22,6 +23,7 @@ mod shadow_reach;
 pub(crate) mod rt_light;
 mod tree_detail;
 mod tree_distance;
+mod ray_plants;
 mod truekeys;
 pub mod effects;
 pub mod first_person;
@@ -87,6 +89,14 @@ pub(crate) fn thread_block() -> usize {
     }
 }
 
+/// What goes in after everything else: three hot spots of the engine's own code ([`hotspots`]).
+///
+/// # Safety
+/// As [`install`], and nothing else is put in after it.
+pub unsafe fn finish(base: usize, info: &darner_pe::ImageInfo) {
+    hotspots::install(base, info);
+}
+
 /// Puts all of them in place.
 ///
 /// # Safety
@@ -111,6 +121,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     cutscene_bars::install(base);
     // (Polka's: each leaves the engine as it is where its code is another one.)
     tree_distance::install(base);
+    // SAFETY: by contract.
+    unsafe { ray_plants::install(base)? };
+
     tree_detail::install(base);
     // SAFETY: by contract.
     unsafe { rt_light::install(base) };

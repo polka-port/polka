@@ -189,10 +189,10 @@ function showUpdate(): void {
     <p>${tx('Installed v{0}', info.currentVersion)}</p>
     <p>${tx('Polka will verify the download against the SHA-256 checksum from {0}.', info.source ?? 'git.gtahub.st')}</p>
     <div class="release-notes" tabindex="0" dir="auto">${esc(info.notes.trim() || info.releaseName)}</div>
-    <p>${tx('Your settings, saves and shader cache are kept.')}</p>
+    <p>${tx('It is unpacked into a new folder next to this one. This build, your settings, saves and shader cache stay as they are.')}</p>
     <div class="version-actions">
       <button class="btn" type="button" autofocus>${tx('Cancel')}</button>
-      <button class="btn primary" type="button">${tx('Update & Restart')}</button>
+      <button class="btn primary" type="button">${tx('Download')}</button>
     </div>`
   const [cancel, next] = dialog.querySelectorAll('button')
   dialog.onkeydown = guardRepeat
@@ -237,7 +237,7 @@ async function showPreviousVersions(): Promise<void> {
   dialog.className = 'version-picker'
   dialog.setAttribute('aria-labelledby', 'version-title')
   dialog.innerHTML = `
-    <h2 id="version-title">${tx('Previous versions')}</h2>
+    <h2 id="version-title">${tx('Other versions')}</h2>
     <p role="status">${tx('Loading versions…')}</p>
     <div class="select-wrap" hidden>
       <select class="select-native" aria-label="${tx('Choose a version')}"></select>
@@ -245,7 +245,7 @@ async function showPreviousVersions(): Promise<void> {
     </div>
     <div class="version-actions">
       <button class="btn" type="button" autofocus>${tx('Cancel')}</button>
-      <button class="btn primary" type="button" hidden disabled>${tx('Roll back')}</button>
+      <button class="btn primary" type="button" hidden disabled>${tx('Choose')}</button>
     </div>`
   const title = dialog.querySelector('h2')!
   const status = dialog.querySelector('p')!
@@ -281,11 +281,11 @@ async function showPreviousVersions(): Promise<void> {
     next.onclick = () => {
       const version = picker.value
       if (!versions.some(v => v.latestVersion === version)) return
-      title.textContent = t('Install Polka v{0}?', version)
-      status.textContent = t('This replaces Polka and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.')
+      title.textContent = t('Download Polka v{0}?', version)
+      status.textContent = t('It is checked against its SHA-256 from github.com and unpacked into a new folder next to this one. This build stays as it is.')
       closeDropdown(dialog)
       picker.parentElement!.hidden = true
-      next.textContent = t('Install and restart')
+      next.textContent = t('Download')
       cancel.focus()
       next.onclick = event => {
         // A double-click on Roll back must not approve the replacement.
@@ -320,7 +320,13 @@ async function installUpdate(version?: string): Promise<void> {
   try {
     if (state.runtimeAuto?.active) await state.runtimeAuto.stop()
     await flushPendingWrites()
-    await invoke<UpdateInfo>('install_update', { larpExe: state.config.paths.larpExe, version: version ?? null })
+    const got = await invoke<UpdateInfo>('install_update', { larpExe: state.config.paths.larpExe, version: version ?? null })
+    // Nothing was replaced: the release lies in its own new folder, which is now open.
+    setUpdateEditingLocked(false)
+    state.updateProgress = undefined
+    setNotice(t('Polka v{0} is in a new folder next to this one (Polka-v{0}). This build was not changed.', got.latestVersion))
+    views.updateChrome()
+    state.runtimeAuto?.settled()
   } catch (error) {
     setUpdateEditingLocked(false)
     state.updateProgress = undefined

@@ -3259,7 +3259,11 @@ fn view(s: &State) -> View {
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values[at].clone() },
+                        value: match o.key {
+                            "sensitivity" => format!("{:.2}", mouse::look_sensitivity()),
+                            "card_budget" if fixed && at == 0 => crate::render::limit::target_mib().map_or_else(|| values[at].clone(), |mib| format!("{mib} MiB")),
+                            _ => values[at].clone(),
+                        },
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
@@ -3799,7 +3803,7 @@ fn view(s: &State) -> View {
         hover_tab: s.menu.look.hover_tab,
         top: s.menu.look.top.filter(|&(t, ..)| t == tab).map(|(_, top, free)| (top, free)),
         chinese,
-        title: "POLKA".to_owned(),
+        title: String::new(),
         tabs: tabs.iter().map(|page| {
             let key = match page.name {
                 QUICK => "look.section.quick",

@@ -173,6 +173,8 @@ export function graphicsPresets() {
       draw_distance: profile.draw, object_detail_distance: 'default',
       crowd_density: profile.density, traffic_density: profile.density,
     }
+    // Max FPS is for the highest frame rate: Ray Reconstruction costs frames, so the preset turns it off (the other presets leave it as it is).
+    if (profile.id === 'max-fps') settings.ray_reconstruction = 'off'
     for (const key of pins) delete settings[key]
     return { ...profile, launch: fg.launch, settings }
   })

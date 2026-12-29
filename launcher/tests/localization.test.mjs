@@ -258,7 +258,7 @@ test('Windows display language, regional aliases and manual overrides', async ()
 
 test('Vietnamese covers the native descriptions used when the launcher has no shorter copy', async () => {
   const vi = (await import('../src/locales/vi.ts')).default
-  const settings = read('../../crates/larp-game/src/settings.rs')
+  const settings = read('../../native/crates/darner-game/src/settings.rs')
   const descriptions = new Set()
   for (const [, literal] of settings.matchAll(/(?:about: |untested\("[^"]+", "[^"]+", )("(?:[^"\\]|\\.)*")/g)) {
     descriptions.add(JSON.parse(literal))
@@ -596,7 +596,7 @@ test('Raw reflections name their needs and what they hold in every locale', asyn
 test('frame pacing is translated and described the same way in F10 and the launcher', async () => {
   const { label, description } = settingCopy.frame_pacing
   assert.equal(friendlyDescriptions.frame_pacing, description)
-  const f10 = read('../../crates/larp-hle/src/settings/menu/catalog.rs')
+  const f10 = read('../../native/crates/darner-pc/src/panels/f1/polka/catalog.rs')
   const [, name, about] = f10.match(/"frame_pacing" => row\("([^"]+)",\s*"([^"]+)"\)/)
   assert.deepEqual([name, about], [label, description])
   for (const code of languages) {
@@ -855,7 +855,7 @@ function requiredMessages() {
       if (key !== 'gameLanguage' || value === 'auto') required.add(label)
     }
   }
-  const settings = read('../../crates/larp-game/src/settings.rs')
+  const settings = read('../../native/crates/darner-game/src/settings.rs')
   for (const label of titleChoiceLabels(settings)) required.add(label)
   for (const root of modules) {
     function scan(node) {
@@ -1223,7 +1223,7 @@ test('Map / View stays rebindable and explains the camera shortcuts in every lan
   assert.equal(view.label, 'Map / View')
   assert.equal(view.pad, 'View')
   assert.match(view.description, /Opens the map.*D-Pad Down.*Space.*cycle cameras/)
-  const runtime = read('../../crates/larp-hle/src/modules/gameinput/mnk.rs').replaceAll('\r\n', '\n')
+  const runtime = read('../../native/crates/darner-input/src/mnk.rs').replaceAll('\r\n', '\n')
   for (const [row, binding] of [[view, 'V'], [down, 'Down']]) {
     const meta = runtime.split('\n').find(line => line.includes('ControlMeta { key: "' + row.key + '"'))
     assert.ok(meta.includes(row.label) && meta.includes('default_text: "' + binding + '"'))
@@ -1305,7 +1305,7 @@ test('conflict buttons name the binding they remove and distinguish multiple key
 })
 
 test('aircraft bindings match F10 defaults and have translated controls', async () => {
-  const runtime = read('../../crates/larp-hle/src/modules/gameinput/mnk.rs').replaceAll('\r\n', '\n')
+  const runtime = read('../../native/crates/darner-input/src/mnk.rs').replaceAll('\r\n', '\n')
   const aircraft = keybindGroups.find(group => group.title === 'Vehicles and aircraft').actions
   const html = keyboardFixture().renderKeybindsTab()
   for (const key of ['aircraftBumperYaw', 'aircraftTenkeyless']) {
@@ -1339,7 +1339,7 @@ test('aircraft bindings match F10 defaults and have translated controls', async 
 test('all 14 catalogs and English fallback cover the stick messages', async () => {
   globalThis.document = { documentElement: {} }
   const stickKeys = ['left_stick_sensitivity', 'right_stick_sensitivity', 'left_stick_curve', 'right_stick_curve']
-  const title = read('../../crates/larp-game/src/settings.rs')
+  const title = read('../../native/crates/darner-game/src/settings.rs')
   const messages = new Set(stickKeys.flatMap(key => [
     title.split('key: "' + key + '"')[1].match(/label: "([^"]+)"/)[1],
     friendlyDescriptions[key],

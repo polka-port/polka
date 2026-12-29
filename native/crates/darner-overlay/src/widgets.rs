@@ -20,52 +20,27 @@ fn centered(canvas: &mut Canvas, rect: Rect, label: &str, style: TextStyle, colo
 
 /// The mark, a rounded square `size` wide.
 pub fn logo(canvas: &mut Canvas, theme: &Theme, at: Point, size: f32) {
-    // Keep the two closed paths in the original SVG's coordinates.
-    enum Edge {
-        Line(i16, i16),
-        Quad(i16, i16, i16, i16),
-    }
-    use Edge::{Line, Quad};
-    const SQUARE: &[Edge] = &[
-        Line(588, 630), Quad(588, 545, 673, 545), Line(863, 545), Quad(948, 545, 948, 630),
-        Line(948, 823), Quad(948, 908, 863, 908), Line(673, 908), Quad(588, 908, 588, 823),
+    // Where each dot sits on a grid of 15 by 25, and how far down the run of colours it is.
+    const DOTS: [(f32, f32, f32); 9] = [
+        (2.5, 2.5, 0.0), (7.5, 2.5, 0.075), (12.5, 5.0, 0.275), (2.5, 7.5, 0.25), (12.5, 10.0, 0.525),
+        (2.5, 12.5, 0.5), (7.5, 12.5, 0.575), (2.5, 17.5, 0.75), (2.5, 22.5, 1.0),
     ];
-    // Polka's P: the letter, and the hole of its bowl in the square's colour over it.
-    const GLYPH: &[Edge] = &[
-        Line(672, 626), Line(800, 626), Quad(884, 626, 884, 706), Quad(884, 786, 800, 786), Line(738, 786), Line(738, 858), Line(672, 858),
-    ];
-    const BOWL: &[Edge] = &[Line(738, 680), Line(792, 680), Quad(820, 680, 820, 706), Quad(820, 732, 792, 732), Line(738, 732)];
-    const STEPS: usize = 8;
     if !size.is_finite() || size <= 0.0 {
         return;
     }
-    // viewBox="588 545 360 363", centred in a square viewport.
-    let scale = size / 363.0;
-    let point = |x, y| Point::new(at.x + (f32::from(x) - 586.5) * scale, at.y + (f32::from(y) - 545.0) * scale);
-    let mut points = Vec::with_capacity(GLYPH.len() * STEPS);
-    for (path, colour) in [(SQUARE, theme.accent), (GLYPH, theme.on_accent), (BOWL, theme.accent)] {
-        points.clear();
-        let mut start = at;
-        for edge in path {
-            match *edge {
-                Line(x, y) => {
-                    start = point(x, y);
-                    points.push(start);
-                }
-                Quad(cx, cy, x, y) => {
-                    let control = point(cx, cy);
-                    let end = point(x, y);
-                    for i in 1..=STEPS {
-                        let t = i as f32 / STEPS as f32;
-                        let u = 1.0 - t;
-                        let quad = |a, b, c| u * u * a + 2.0 * u * t * b + t * t * c;
-                        points.push(Point::new(quad(start.x, control.x, end.x), quad(start.y, control.y, end.y)));
-                    }
-                    start = end;
-                }
-            }
-        }
-        canvas.polygon(&points, colour);
+    let run = [(0.0, theme.accent), (0.42, Rgb::hex(0xa55cff)), (0.78, Rgb::hex(0x3f7dff)), (1.0, Rgb::hex(0x35e0a8))];
+    let colour = |t: f32| {
+        let i = run.iter().position(|&(stop, _)| t <= stop).unwrap_or(run.len() - 1).max(1);
+        let ((from, a), (to, b)) = (run[i - 1], run[i]);
+        a.mix(b, (t - from) / (to - from))
+    };
+    // As high as the square it is given, and in its middle.
+    let unit = size / 25.0;
+    let left = at.x + (size - 15.0 * unit) / 2.0;
+    let radius = 2.1 * unit;
+    for (x, y, t) in DOTS {
+        let dot = Rect::new(left + x * unit - radius, at.y + y * unit - radius, 2.0 * radius, 2.0 * radius);
+        canvas.rounded(dot, radius, colour(t));
     }
 }
 

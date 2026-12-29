@@ -34,6 +34,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (word == 0xffffffffu || (word & filled) != 0u) {
         return;
     }
+    float3 colour = samples[id.xy].rgb;
+    colour = select(isnan(colour), 0.0, clamp(colour, 0.0, 65408.0));
+    float top = max(colour.r, max(colour.g, colour.b));
+    // The limit is at least 48 regardless of the eight neighbours.
+    [branch] if (top <= 48.0) {
+        lit[id.xy] = packed(colour);
+        return;
+    }
     // One point far brighter than those around it would be smeared over the picture: it gets as bright as they are, or 48 (Darner's limit).
     // A sunlit cloud is brighter than that in all of them, and stays. (It was black here.)
     float around = 0.0;
@@ -54,8 +62,5 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
     float limit = max(48.0, count > 0.0 ? around / count : 0.0);
-    float3 colour = samples[id.xy].rgb;
-    colour = select(isnan(colour), 0.0, clamp(colour, 0.0, 65408.0));
-    float top = max(colour.r, max(colour.g, colour.b));
     lit[id.xy] = packed(top > limit ? colour * (limit / top) : colour);
 }

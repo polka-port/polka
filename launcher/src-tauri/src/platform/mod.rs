@@ -58,16 +58,20 @@ pub(crate) struct Capabilities {
     key_hints: Vec<(&'static str, &'static str)>,
     messages: Vec<(&'static str, String)>,
 }
+/// This core cannot read or write the legacy NVIDIA shader heap profile.
+/// In particular a successful process exit used to say nothing about the driver.
+pub(crate) const DRIVER_PROFILE: bool = false;
+
 pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
     let root = c.paths.larp_exe.parent().map(Path::to_owned);
     let facts = Capabilities {
         update_mode: "automatic",
         archive: "vodka-win64.zip",
-        profile: true,
+        profile: DRIVER_PROFILE,
         agility: true,
         shortcut: true,
         required_checks: vec!["cpu", "gamefiles", "shaders", "shader-folder"],
-        actions: vec!["play", "shaders", "profile", "update", "benchmark"],
+        actions: vec!["play", "shaders", "update", "benchmark"],
         runtime_dir: root.clone(),
         core: c.paths.larp_exe.clone(),
         shader_dir: root.and_then(|r| crate::pcsetup::resolve_shader_replace_dir(c, &r)),

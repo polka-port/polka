@@ -2170,7 +2170,7 @@ fn paint_as_vodka(v: &MenuView, width: u32, height: u32) -> (u32, u32, Vec<[u8; 
     let base = (w / 1600.0).min(h / 900.0);
     let margin = (12.0 * base).round();
     let scale = base.min((w - 2.0 * margin) / SIZE.width).min((h - 2.0 * margin) / SIZE.height).max(0.2);
-    let picture = view.draw_with_opacity(&darner_overlay::Theme::EMBER, scale, 100u32.saturating_sub(u32::from(v.see)));
+    let picture = view.draw_with_opacity(&darner_overlay::Theme::POLKA.for_opacity(100u32.saturating_sub(u32::from(v.see))), scale, 100u32.saturating_sub(u32::from(v.see)));
     let back = |c: u8, a: u8| if a == 0 { 0 } else { ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8 };
     let pixels = picture.pixels.iter().zip(&picture.alpha).map(|(&[r, g, b], &a)| [back(r, a), back(g, a), back(b, a), a]).collect();
     let size = (picture.width, picture.height);

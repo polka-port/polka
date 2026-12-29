@@ -943,6 +943,610 @@ fn what_mesh_programs_that_hand_on_much_cost() {
     println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
 }
 
+/// What the first group of a draw costs beside the ones behind it: the same groups of a mesh program that reads its vertices from memory, in draws of
+/// one, of eight and of very many.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_draws_first_group_costs() {
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    const BYTES: u64 = 64 << 20;
+    const GROUPS: u32 = 16384;
+    let mesh = |rows: u32, other: u32| {
+        format!(
+            "cbuffer W : register(b0) {{ uint4 w[6]; }}; struct V {{ float4 at : SV_Position; float4 r[{rows}] : TEXCOORD0; }};
+            uint next(ByteAddressBuffer b, uint at) {{ return b.Load(at & {}); }}
+            [outputtopology(\"triangle\")] [numthreads(32, 1, 1)]
+            void main(uint i : SV_GroupIndex, uint3 g : SV_GroupID, out vertices V v[128], out indices uint3 t[128]) {{
+                SetMeshOutputCounts(128, 128);
+                ByteAddressBuffer b = ResourceDescriptorHeap[0];
+                uint seed = ((w[0].x + g.x) * 104729 + w[0].y * 7919 + 1 + {other}) * 64;
+                [loop] for (uint r = 0; r < 4; ++r) {{ uint n = i + r * 32; uint h = next(b, next(b, next(b, seed)));
+                    uint a = next(b, (h & ~0xfff) + n * 4); uint c = next(b, (h & ~0xffff) + (a & 0xfffc)); uint q = next(b, (h & ~0xfff) + 2048 + n * 4);
+                    v[n].at = float4(0.9 + 1e-9 * (c & 7), 0.9 + 1e-9 * (c >> 29), 0.5, 1);
+                    [unroll] for (uint j = 0; j < {rows}; ++j) v[n].r[j] = float4(c, q, j, c ^ q);
+                    t[n] = uint3(n, (n + 1 + (q >> 31)) % 128, (n + 2) % 128); }} }}",
+            BYTES - 4
+        )
+    };
+    // (It reads all the rows: what the pixel program does not read costs the mesh program next to nothing.)
+    let pixel = |rows: u32| {
+        format!("float4 main(float4 at : SV_Position, float4 r[{rows}] : TEXCOORD0) : SV_Target {{ float4 all = at; [unroll] for (uint j = 0; j < {rows}; ++j) all += r[j]; return all; }}")
+    };
+    let root = signature(d, true, [24, 24], false);
+    let onto = Onto::new(&gpu, [2048, 2048]);
+    let watch = Watch::new(&gpu);
+    // SAFETY: as in the measurements above.
+    unsafe {
+        let memory = committed(d, D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_NONE);
+        let mut n = 0x9e37_79b9_7f4a_7c15u64;
+        let words = (0..BYTES / 8).flat_map(|_| {
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (n ^ n >> 29).to_le_bytes()
+        });
+        gpu.write_buffer(&memory, 0, &words.collect::<Vec<u8>>());
+        let heap: ID3D12DescriptorHeap = d
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default() })
+            .unwrap();
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: (BYTES / 4) as u32, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() } },
+        };
+        d.CreateShaderResourceView(&memory, Some(&view), heap.GetCPUDescriptorHandleForHeapStart());
+        println!("ns of the card for a group of 128 vertices that reads them from memory, {GROUPS} groups in all; in draws of 1, 2, 4, 8, 32 and 1024 groups:");
+        for rows in [2u32, 8, 12] {
+            let (Some(m), Some(m2), Some(p)) = (compiled("ms_6_6", &mesh(rows, 0)), compiled("ms_6_6", &mesh(rows, 3)), compiled("ps_6_6", &pixel(rows))) else { return };
+            let state = pipeline(d, &root, true, &m, Some(&p), true, (true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
+            let second = pipeline(d, &root, true, &m2, Some(&p), true, (true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
+            for (how, words, turns) in [
+                ("each draw with another number only", 1u32, 0u32),
+                ("each draw with 24 other numbers", 24, 0),
+                ("each draw with 24 other numbers, two programs in turn", 24, 1),
+                ("each draw with 24 other numbers, another program at every fourth draw", 24, 4),
+            ] {
+                let mut says = String::new();
+                for groups in [1u32, 2, 4, 8, 32, 1024] {
+                    let draws = GROUPS / groups;
+                    let mut least = f64::MAX;
+                    for turn in 0..=TIMES {
+                        let took = watch.time(
+                            |l| {
+                                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                                onto.bind(l, true);
+                                l.ClearDepthStencilView(onto.at[1], D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+                                l.SetGraphicsRootSignature(&root);
+                                l.SetPipelineState(&state);
+                            },
+                            |l| {
+                                for i in 0..draws {
+                                    if turns != 0 && i % turns == 0 {
+                                        l.SetPipelineState(if i / turns % 2 == 0 { &state } else { &second });
+                                    }
+                                    for word in 0..words {
+                                        l.SetGraphicsRoot32BitConstant(0, if word == 0 { i * groups } else if word == 1 { turn as u32 * 131 } else { i ^ word }, word);
+                                    }
+                                    l.DispatchMesh(groups, 1, 1);
+                                }
+                            },
+                        );
+                        if turn > 0 {
+                            least = least.min(took[0] * 1e3 / f64::from(GROUPS));
+                        }
+                    }
+                    says.push_str(&format!("{least:8.1}"));
+                }
+                println!("  {says}  {rows} rows handed on beside the position, {how}");
+            }
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
+/// What a mesh program of 128 vertices costs by how its 128 threads are laid out for a card of 32-lane waves, when all threads first read the same
+/// things (a draw's and a group's numbers: `HEAD` reads behind a chain of three) and then their own vertex.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_folded_mesh_program_costs() {
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    const BYTES: u64 = 64 << 20;
+    // `form`: L the rounds one after the other with everything in them (ours today), H the same with the shared reads before the rounds, U 128 threads
+    // as they came, T the rounds' reads together behind the shared ones.
+    // `known`: the group says how much it makes with numbers the driver sees in the program; else with one it reads. `shared`: so many reads of all threads.
+    let mesh = |form: char, rows: u32, known: bool, shared: u32| {
+        let head = format!(
+            "uint h = next(b, next(b, next(b, seed))); uint m = 0; [unroll] for (uint k = 0; k < {shared}; ++k) m ^= next(b, (h & ~0xfff) + 1024 + k * 64);"
+        );
+        let says = if known { "SetMeshOutputCounts(128, 128);" } else { "SetMeshOutputCounts(128 + (w[1].y >> 31), 128 + (w[1].y >> 31));" };
+        let own = |n: &str, r: &str| format!("uint a{r} = next(b, (h & ~0xfff) + {n} * 4); uint q{r}_ = next(b, (h & ~0xfff) + 2048 + {n} * 4);");
+        // (The names end in `_`: declared anew inside the braces of the write, a name would not be what stood there before.)
+        let far = |r: &str| format!("uint c{r}_ = next(b, (h & ~0xffff) + (a{r} & 0xfffc)) ^ m;");
+        let more = if rows == 0 { String::new() } else { format!("[unroll] for (uint j = 0; j < {rows}; ++j) v[n].r[j] = float4(c, q, j, c ^ q);") };
+        let write = |n: &str, r: &str| {
+            format!(
+                "{{ uint n = {n}, c = c{r}_, q = q{r}_; v[n].at = float4(0.9 + 1e-9 * (c & 7), 0.9 + 1e-9 * (c >> 29), 0.5, 1);
+                   {more} t[n] = uint3(n, (n + 1 + (q >> 31)) % 128, (n + 2) % 128); }}"
+            )
+        };
+        let one = |n: &str, r: &str| format!("{} {} {}", own(n, r), far(r), write(n, r));
+        let (threads, body) = match form {
+            'U' => (128, format!("{head} {}", one("i", ""))),
+            'L' => (32, format!("[loop] for (uint r = 0; r < 4; ++r) {{ {head} {} }}", one("(i + r * 32)", ""))),
+            'H' => (32, format!("{head} [loop] for (uint r = 0; r < 4; ++r) {{ {} }}", one("(i + r * 32)", ""))),
+            _ => {
+                let each = |f: &dyn Fn(&str, &str) -> String| (0..4).map(|r| f(&format!("(i + {})", r * 32), &r.to_string())).collect::<String>();
+                (32, format!("{head} {} {} {}", each(&|n, r| own(n, r)), each(&|_, r| far(r)), each(&|n, r| write(n, r))))
+            }
+        };
+        let member = if rows == 0 { String::new() } else { format!("float4 r[{rows}] : TEXCOORD0;") };
+        format!(
+            "cbuffer W : register(b0) {{ uint4 w[6]; }}; struct V {{ float4 at : SV_Position; {member} }};
+            uint next(ByteAddressBuffer b, uint at) {{ return b.Load(at & {}); }}
+            [outputtopology(\"triangle\")] [numthreads({threads}, 1, 1)]
+            void main(uint i : SV_GroupIndex, uint3 g : SV_GroupID, out vertices V v[128], out indices uint3 t[128]) {{
+                {says}
+                ByteAddressBuffer b = ResourceDescriptorHeap[0];
+                uint seed = ((w[0].x + g.x) * 104729 + w[0].y * 7919 + 1) * 64;
+                {body} }}",
+            BYTES - 4
+        )
+    };
+    let pixel = |rows: u32| {
+        if rows == 0 {
+            return "float4 main(float4 at : SV_Position) : SV_Target { return at; }".to_owned();
+        }
+        format!("float4 main(float4 at : SV_Position, float4 r[{rows}] : TEXCOORD0) : SV_Target {{ float4 all = at; [unroll] for (uint j = 0; j < {rows}; ++j) all += r[j]; return all; }}")
+    };
+    let root = signature(d, true, [24, 24], false);
+    let onto = Onto::new(&gpu, [2048, 2048]);
+    let watch = Watch::new(&gpu);
+    // SAFETY: as in the measurements above.
+    unsafe {
+        let memory = committed(d, D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_NONE);
+        let mut n = 0x9e37_79b9_7f4a_7c15u64;
+        let words = (0..BYTES / 8).flat_map(|_| {
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (n ^ n >> 29).to_le_bytes()
+        });
+        gpu.write_buffer(&memory, 0, &words.collect::<Vec<u8>>());
+        let heap: ID3D12DescriptorHeap = d
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default() })
+            .unwrap();
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: (BYTES / 4) as u32, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() } },
+        };
+        d.CreateShaderResourceView(&memory, Some(&view), heap.GetCPUDescriptorHandleForHeapStart());
+        let many = [0u32, 2, 4, 6, 8, 10, 12];
+        println!("ns of the card for a group of 128 vertices, by the rows handed on beside the position {many:?}; draws of 1 group, then of 8:");
+        for (name, form, known, shared) in [
+            ("32 threads, four rounds, everything in each (ours today)", 'L', true, 12),
+            ("32 threads, four rounds, what all threads read before them", 'H', true, 12),
+            ("32 threads, the rounds' reads together", 'T', true, 12),
+            ("128 threads as they came", 'U', true, 12),
+            ("32 threads, four rounds; how much it makes is read", 'L', false, 12),
+            ("32 threads, the rounds' reads together; how much it makes is read", 'T', false, 12),
+            ("128 threads as they came; how much it makes is read", 'U', false, 12),
+            ("32 threads, four rounds; nothing shared is read", 'L', true, 0),
+            ("32 threads, the rounds' reads together; nothing shared is read", 'T', true, 0),
+            ("128 threads as they came; nothing shared is read", 'U', true, 0),
+            ("32 threads, four rounds; how much it makes is read, nothing shared", 'L', false, 0),
+            ("32 threads, the rounds' reads together; how much it makes is read, nothing shared", 'T', false, 0),
+            ("128 threads as they came; how much it makes is read, nothing shared", 'U', false, 0),
+        ] {
+            let mut says = [String::new(), String::new()];
+            for rows in many {
+                let (Some(m), Some(p)) = (compiled("ms_6_6", &mesh(form, rows, known, shared)), compiled("ps_6_6", &pixel(rows))) else { return };
+                let state = pipeline(d, &root, true, &m, Some(&p), true, (true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
+                for (which, groups) in [1u32, 8].into_iter().enumerate() {
+                    let draws = 8192 / groups;
+                    let mut least = f64::MAX;
+                    for turn in 0..=TIMES {
+                        let took = watch.time(
+                            |l| {
+                                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                                onto.bind(l, true);
+                                l.ClearDepthStencilView(onto.at[1], D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+                                l.SetGraphicsRootSignature(&root);
+                                l.SetPipelineState(&state);
+                            },
+                            |l| {
+                                for i in 0..draws {
+                                    l.SetGraphicsRoot32BitConstant(0, i * groups, 0);
+                                    l.SetGraphicsRoot32BitConstant(0, turn as u32 * 131, 1);
+                                    l.DispatchMesh(groups, 1, 1);
+                                }
+                            },
+                        );
+                        if turn > 0 {
+                            least = least.min(took[0] * 1e3 / 8192.0);
+                        }
+                    }
+                    says[which].push_str(&format!("{least:7.1}"));
+                }
+            }
+            println!("  {} |{}  {name}", says[0], says[1]);
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
+/// What it costs to say a group makes 128 vertices and 128 triangles when it makes fewer: the pack's mesh programs say the most there can be at their
+/// start and write triangles of nothing for the rest, so that they can run as four rounds of 32 threads. `real`: what the group makes.
+#[test]
+#[ignore = "a measurement"]
+fn what_saying_more_than_a_group_makes_costs() {
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    const BYTES: u64 = 64 << 20;
+    // `form`: A says 128 and 128 and fills up (ours today), B says what it makes, C says what it makes and runs only the rounds that write.
+    let mesh = |form: char, rows: u32| {
+        let says = if form == 'A' { "SetMeshOutputCounts(128, 128);" } else { "SetMeshOutputCounts(vs, ps);" };
+        let rounds = if form == 'C' { "(max(vs, ps) + 31) >> 5" } else { "4" };
+        let fill = if form == 'A' { "t[n] = uint3(0, 0, 0);" } else { "" };
+        let more = if rows == 0 { String::new() } else { format!("[unroll] for (uint j = 0; j < {rows}; ++j) v[n].r[j] = float4(c, a, j, c ^ a);") };
+        let member = if rows == 0 { String::new() } else { format!("float4 r[{rows}] : TEXCOORD0;") };
+        format!(
+            "cbuffer W : register(b0) {{ uint4 w[6]; }}; struct V {{ float4 at : SV_Position; {member} }};
+            uint next(ByteAddressBuffer b, uint at) {{ return b.Load(at & {}); }}
+            [outputtopology(\"triangle\")] [numthreads(32, 1, 1)]
+            void main(uint i : SV_GroupIndex, uint3 g : SV_GroupID, out vertices V v[128], out indices uint3 t[128]) {{
+                ByteAddressBuffer b = ResourceDescriptorHeap[0];
+                uint seed = ((w[0].x + g.x) * 104729 + w[0].y * 7919 + 1) * 64;
+                uint h = next(b, next(b, next(b, seed)));
+                uint vs = w[0].z, ps = w[0].w;
+                {says}
+                uint most = {rounds};
+                [loop] for (uint r = 0; r < most; ++r) {{
+                    uint n = i + r * 32;
+                    {fill}
+                    if (n < vs) {{
+                        uint a = next(b, (h & ~0xfff) + n * 4); uint c = next(b, (h & ~0xffff) + (a & 0xfffc));
+                        v[n].at = float4(0.9 + 1e-9 * (c & 7), 0.9 + 1e-9 * (c >> 29), 0.5, 1); {more}
+                    }}
+                    if (n < ps) {{ uint q = next(b, (h & ~0xfff) + 2048 + n * 4); t[n] = uint3(n % vs, (n + 1 + (q >> 31)) % vs, (n + 2) % vs); }}
+                }} }}",
+            BYTES - 4
+        )
+    };
+    let pixel = |rows: u32| {
+        if rows == 0 {
+            return "float4 main(float4 at : SV_Position) : SV_Target { return at; }".to_owned();
+        }
+        format!("float4 main(float4 at : SV_Position, float4 r[{rows}] : TEXCOORD0) : SV_Target {{ float4 all = at; [unroll] for (uint j = 0; j < {rows}; ++j) all += r[j]; return all; }}")
+    };
+    let root = signature(d, true, [24, 24], false);
+    let onto = Onto::new(&gpu, [2048, 2048]);
+    let watch = Watch::new(&gpu);
+    // SAFETY: as in the measurements above.
+    unsafe {
+        let memory = committed(d, D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_NONE);
+        let mut n = 0x9e37_79b9_7f4a_7c15u64;
+        let words = (0..BYTES / 8).flat_map(|_| {
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (n ^ n >> 29).to_le_bytes()
+        });
+        gpu.write_buffer(&memory, 0, &words.collect::<Vec<u8>>());
+        let heap: ID3D12DescriptorHeap = d
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default() })
+            .unwrap();
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: (BYTES / 4) as u32, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() } },
+        };
+        d.CreateShaderResourceView(&memory, Some(&view), heap.GetCPUDescriptorHandleForHeapStart());
+        let real = [[128u32, 128], [96, 126], [64, 98], [40, 60], [24, 30], [8, 6]];
+        println!("ns of the card for a group, by the vertices and triangles it makes {real:?}; draws of 1 group, then of 8:");
+        for rows in [0u32, 4, 8] {
+            for (name, form) in [("says 128 and 128, fills up (ours today)", 'A'), ("says what it makes", 'B'), ("says what it makes, only the rounds that write", 'C')] {
+                let (Some(m), Some(p)) = (compiled("ms_6_6", &mesh(form, rows)), compiled("ps_6_6", &pixel(rows))) else { return };
+                let state = pipeline(d, &root, true, &m, Some(&p), true, (true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
+                let mut says = [String::new(), String::new()];
+                for [vs, ps] in real {
+                    for (which, groups) in [1u32, 8].into_iter().enumerate() {
+                        let draws = 8192 / groups;
+                        let mut least = f64::MAX;
+                        for turn in 0..=TIMES {
+                            let took = watch.time(
+                                |l| {
+                                    l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                                    onto.bind(l, true);
+                                    l.ClearDepthStencilView(onto.at[1], D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+                                    l.SetGraphicsRootSignature(&root);
+                                    l.SetPipelineState(&state);
+                                    l.SetGraphicsRoot32BitConstant(0, vs, 2);
+                                    l.SetGraphicsRoot32BitConstant(0, ps, 3);
+                                },
+                                |l| {
+                                    for i in 0..draws {
+                                        l.SetGraphicsRoot32BitConstant(0, i * groups, 0);
+                                        l.SetGraphicsRoot32BitConstant(0, turn as u32 * 131, 1);
+                                        l.DispatchMesh(groups, 1, 1);
+                                    }
+                                },
+                            );
+                            if turn > 0 {
+                                least = least.min(took[0] * 1e3 / 8192.0);
+                            }
+                        }
+                        says[which].push_str(&format!("{least:7.1}"));
+                    }
+                }
+                println!("  {} |{}  {rows} rows, {name}", says[0], says[1]);
+            }
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
+/// What another program costs by how long the programs are: two mesh programs (and pixel programs) of so many steps in turn, one small triangle each.
+#[test]
+#[ignore = "a measurement"]
+fn what_another_long_program_costs() {
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    const DRAWS: u32 = 4096;
+    // (Steps that depend on a word nobody knows before the draw, so that none can be left out; `other` makes it another program.)
+    let steps = |n: u32, other: u32| (0..n).map(|k| format!("x = (x ^ (x >> {})) * {}u + {}u; ", 7 + k % 13, 0x9e37_79b1u32.wrapping_add(k * 2 + other), k + other)).collect::<String>();
+    // `apart`: each draw's triangle lies somewhere else, so that no pixel is drawn twice in a row.
+    let mesh = |n: u32, other: u32, apart: bool| {
+        let place = if apart { "float2(-0.9 + (w[0].y % 61) * 0.029, -0.9 + (w[0].y / 61 % 61) * 0.029)" } else { "float2(0.5, 0.5)" };
+        format!(
+            "struct V {{ float4 at : SV_Position; float4 r : TEXCOORD0; }}; cbuffer W : register(b0) {{ uint4 w[6]; }};
+            [outputtopology(\"triangle\")] [numthreads(4, 1, 1)] void main(uint i : SV_GroupIndex, out vertices V v[4], out indices uint3 t[1]) {{
+                SetMeshOutputCounts(3, 1); uint x = w[0].x + i; {} float2 p = {place};
+                if (i < 3) {{ v[i].at = float4(p.x + 0.004 * (i == 1) + 1e-12 * (x & 3), p.y + 0.004 * (i == 2), 0.5, 1); v[i].r = float4(x & 1, 0, 0, 0); }} if (i == 0) t[0] = uint3(0, 1, 2); }}",
+            steps(n, other)
+        )
+    };
+    let pixel = |n: u32, other: u32| {
+        format!("cbuffer W : register(b0) {{ uint4 w[6]; }}; float4 main(float4 at : SV_Position, float4 r : TEXCOORD0) : SV_Target {{ uint x = w[0].x + uint(at.x); {} return r + (x & 1); }}", steps(n, other))
+    };
+    let root = signature(d, true, [24, 24], false);
+    let onto = Onto::new(&gpu, [2048, 2048]);
+    let watch = Watch::new(&gpu);
+    println!("ns of the card for a draw of one small triangle, {DRAWS} draws: one program all along; two in turn; four in turn; 16 in turn");
+    // SAFETY: plain creations and lists of our own, run to their end.
+    unsafe {
+        for (name, in_mesh, in_pixel, apart) in [
+            ("short programs", 0u32, 0u32, false),
+            ("pixel programs of 500 steps", 0, 500, false),
+            ("pixel programs of 2000 steps", 0, 2000, false),
+            ("short programs, each draw at another place", 0, 0, true),
+            ("pixel programs of 500 steps, each draw at another place", 0, 500, true),
+            ("pixel programs of 2000 steps, each draw at another place", 0, 2000, true),
+            ("mesh programs of 2000 steps, each draw at another place", 2000, 0, true),
+        ] {
+            let mut states = Vec::new();
+            for other in 0..16u32 {
+                let (Some(m), Some(p)) = (compiled("ms_6_6", &mesh(in_mesh, other, apart)), compiled("ps_6_6", &pixel(in_pixel, other))) else { return };
+                states.push(pipeline(d, &root, true, &m, Some(&p), true, (true, D3D12_COMPARISON_FUNC_GREATER_EQUAL)));
+            }
+            let mut says = String::new();
+            for round in [1u32, 2, 4, 16] {
+                let mut least = f64::MAX;
+                for turn in 0..=TIMES {
+                    let took = watch.time(
+                        |l| {
+                            onto.bind(l, true);
+                            l.ClearDepthStencilView(onto.at[1], D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+                            l.SetGraphicsRootSignature(&root);
+                            l.SetPipelineState(&states[0]);
+                        },
+                        |l| {
+                            for i in 0..DRAWS {
+                                if round > 1 {
+                                    l.SetPipelineState(&states[(i % round) as usize]);
+                                }
+                                l.SetGraphicsRoot32BitConstant(0, i + turn as u32, 0);
+                                l.SetGraphicsRoot32BitConstant(0, i, 1);
+                                l.SetGraphicsRoot32BitConstant(1, i + turn as u32, 0);
+                                l.DispatchMesh(1, 1, 1);
+                            }
+                        },
+                    );
+                    if turn > 0 {
+                        least = least.min(took[0] * 1e3 / f64::from(DRAWS));
+                    }
+                }
+                says.push_str(&format!("{least:8.1}"));
+            }
+            println!("  {says}  {name}");
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
+/// What another pipeline costs by what is other about it: two in turn, one small triangle a draw, each draw at another place.
+#[test]
+#[ignore = "a measurement"]
+fn what_kind_of_other_pipeline_costs() {
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    const DRAWS: u32 = 4096;
+    let mesh = |other: u32| {
+        format!(
+            "struct V {{ float4 at : SV_Position; float4 r : TEXCOORD0; }}; cbuffer W : register(b0) {{ uint4 w[6]; }};
+            [outputtopology(\"triangle\")] [numthreads(4, 1, 1)] void main(uint i : SV_GroupIndex, out vertices V v[4], out indices uint3 t[1]) {{
+                SetMeshOutputCounts(3, 1); float2 p = float2(-0.9 + (w[0].y % 61) * 0.029, -0.9 + (w[0].y / 61 % 61) * 0.029);
+                if (i < 3) {{ v[i].at = float4(p.x + 0.004 * (i == 1), p.y + 0.004 * (i == 2), 0.5, 1); v[i].r = float4(w[0].x & {}, 0, 0, 0); }} if (i == 0) t[0] = uint3(0, 1, 2); }}",
+            1 + other
+        )
+    };
+    let pixel = |other: u32| format!("float4 main(float4 at : SV_Position, float4 r : TEXCOORD0) : SV_Target {{ return r + {other}; }}");
+    let root = signature(d, true, [24, 24], false);
+    let onto = Onto::new(&gpu, [2048, 2048]);
+    let watch = Watch::new(&gpu);
+    let (Some(m0), Some(m1), Some(p0), Some(p1)) = (compiled("ms_6_6", &mesh(0)), compiled("ms_6_6", &mesh(1)), compiled("ps_6_6", &pixel(0)), compiled("ps_6_6", &pixel(1))) else { return };
+    let usual = (true, D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+    let made = |m: &[u8], p: &[u8], depth| pipeline(d, &root, true, m, Some(p), true, depth);
+    let first = made(&m0, &p0, usual);
+    println!("ns of the card for a draw of one small triangle, {DRAWS} draws: the other pipeline at every draw; at every fourth; at every 16th");
+    // SAFETY: plain creations and lists of our own, run to their end.
+    unsafe {
+        for (name, second) in [
+            ("the same pipeline, set again", first.clone()),
+            ("one made alike", made(&m0, &p0, usual)),
+            ("the same programs, another depth test", made(&m0, &p0, (true, D3D12_COMPARISON_FUNC_GREATER))),
+            ("the same programs, one writes no depth", made(&m0, &p0, (false, D3D12_COMPARISON_FUNC_GREATER_EQUAL))),
+            ("the same mesh program, another pixel program", made(&m0, &p1, usual)),
+            ("another mesh program, the same pixel program", made(&m1, &p0, usual)),
+            ("both other", made(&m1, &p1, usual)),
+        ] {
+            let states = [first.clone(), second];
+            let mut says = String::new();
+            for run in [1u32, 4, 16] {
+                let mut least = f64::MAX;
+                for turn in 0..=TIMES {
+                    let took = watch.time(
+                        |l| {
+                            onto.bind(l, true);
+                            l.ClearDepthStencilView(onto.at[1], D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+                            l.SetGraphicsRootSignature(&root);
+                            l.SetPipelineState(&states[0]);
+                        },
+                        |l| {
+                            for i in 0..DRAWS {
+                                if i % run == 0 {
+                                    l.SetPipelineState(&states[(i / run % 2) as usize]);
+                                }
+                                l.SetGraphicsRoot32BitConstant(0, i + turn as u32, 0);
+                                l.SetGraphicsRoot32BitConstant(0, i, 1);
+                                l.DispatchMesh(1, 1, 1);
+                            }
+                        },
+                    );
+                    if turn > 0 {
+                        least = least.min(took[0] * 1e3 / f64::from(DRAWS));
+                    }
+                }
+                says.push_str(&format!("{least:8.1}"));
+            }
+            println!("  {says}  {name}");
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
+/// What it costs that each draw has textures of its own: the same small draw with one table all along, with a table of its own that shows the same
+/// textures, and with a table of its own that shows other textures.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_draw_with_its_own_textures_costs() {
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    const DRAWS: u32 = 4096;
+    const TEXTURES: u32 = 1024;
+    let mesh = "struct V { float4 at : SV_Position; }; cbuffer W : register(b0) { uint4 w[6]; };
+        [outputtopology(\"triangle\")] [numthreads(4, 1, 1)] void main(uint i : SV_GroupIndex, out vertices V v[4], out indices uint3 t[1]) {
+            SetMeshOutputCounts(3, 1); if (i < 3) v[i].at = float4(0.5 + 0.004 * (i == 1) + 1e-9 * w[0].x, 0.5 + 0.004 * (i == 2), 0.5, 1); if (i == 0) t[0] = uint3(0, 1, 2); }";
+    let pixel = |reads: u32| {
+        let all: String = (0..reads).map(|n| format!(" + t[{n}].Load(p)")).collect();
+        format!("Texture2D<float4> t[4] : register(t0, space2); float4 main(float4 at : SV_Position) : SV_Target {{ int3 p = int3(int2(at.xy) & 63, 0); return at{all}; }}")
+    };
+    let root = signature(d, true, [24, 24], false);
+    let onto = Onto::new(&gpu, [2048, 2048]);
+    let watch = Watch::new(&gpu);
+    let device: ID3D12Device10 = d.cast().unwrap();
+    // SAFETY: plain creations and lists of our own, run to their end.
+    unsafe {
+        let textures: Vec<ID3D12Resource> = (0..TEXTURES)
+            .map(|_| {
+                let desc = D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 64,
+                    Height: 64,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let mut r: Option<ID3D12Resource> = None;
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                device.CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut r).unwrap();
+                r.unwrap()
+            })
+            .collect();
+        let count = DRAWS * 4;
+        let heaps: Vec<ID3D12DescriptorHeap> = (0..2)
+            .map(|_| {
+                d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: count, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default() })
+                    .unwrap()
+            })
+            .collect();
+        let step = d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        // The first heap: every table shows the same four textures. The second: each table four of its own, as far as there are.
+        for (h, heap) in heaps.iter().enumerate() {
+            let first = heap.GetCPUDescriptorHandleForHeapStart();
+            for n in 0..count {
+                let of = if h == 0 { n % 4 } else { n.wrapping_mul(2_654_435_761) % TEXTURES };
+                d.CreateShaderResourceView(&textures[of as usize], None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + n as usize * step });
+            }
+        }
+        println!("ns of the card for a draw of one small triangle, {DRAWS} draws; the pixel program reads 0, 1, 2 and 4 textures:");
+        let Some(m) = compiled("ms_6_6", mesh) else { return };
+        let states: Vec<ID3D12PipelineState> = [0u32, 1, 2, 4]
+            .iter()
+            .filter_map(|&reads| Some(pipeline(d, &root, true, &m, Some(&compiled("ps_6_6", &pixel(reads))?), true, (true, D3D12_COMPARISON_FUNC_GREATER_EQUAL))))
+            .collect();
+        // (Heap, and after how many draws the tables come round again; 0: one table all along.)
+        for (name, heap, round) in [
+            ("one table all along", 0usize, 0u32),
+            ("a table of its own for each draw, the same four textures", 0, DRAWS),
+            ("a table of its own for each draw, textures of its own", 1, DRAWS),
+            ("  the same, two tables in turn", 1, 2),
+            ("  the same, eight tables in turn", 1, 8),
+            ("  the same, 64 tables in turn", 1, 64),
+        ] {
+            let mut says = String::new();
+            for state in &states {
+                let mut least = f64::MAX;
+                for turn in 0..=TIMES {
+                    let base = heaps[heap].GetGPUDescriptorHandleForHeapStart();
+                    let took = watch.time(
+                        |l| {
+                            l.SetDescriptorHeaps(&[Some(heaps[heap].clone())]);
+                            onto.bind(l, true);
+                            l.ClearDepthStencilView(onto.at[1], D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+                            l.SetGraphicsRootSignature(&root);
+                            l.SetPipelineState(state);
+                            l.SetGraphicsRootDescriptorTable(5, base);
+                        },
+                        |l| {
+                            for i in 0..DRAWS {
+                                if round != 0 {
+                                    l.SetGraphicsRootDescriptorTable(5, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base.ptr + u64::from(i % round) * 4 * step as u64 });
+                                }
+                                l.SetGraphicsRoot32BitConstant(0, i + turn as u32, 0);
+                                l.DispatchMesh(1, 1, 1);
+                            }
+                        },
+                    );
+                    if turn > 0 {
+                        least = least.min(took[0] * 1e3 / f64::from(DRAWS));
+                    }
+                }
+                says.push_str(&format!("{least:8.1}"));
+            }
+            println!("  {says}  {name}");
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
 /// What it costs that the card reads a draw's numbers itself, by how far apart they lie, in which memory, and whether it has them at hand.
 #[test]
 #[ignore = "a measurement"]
@@ -1006,6 +1610,157 @@ fn what_numbers_from_far_apart_cost() {
                 }
                 println!("  {says}  {apart:6} bytes apart, {name}");
             }
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
+/// What a mesh draw that turns out empty costs: the card reads its number of groups, and it is nought. With the same pipeline all along, and with
+/// another one set before each, as the game's culled draws have it.
+#[test]
+#[ignore = "a measurement"]
+fn what_an_empty_mesh_draw_costs() {
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    const DRAWS: u32 = 4096;
+    let mesh = |other: u32| {
+        format!(
+            "struct V {{ float4 at : SV_Position; float4 r : TEXCOORD0; }}; cbuffer W : register(b0) {{ uint4 w[6]; }};
+            [outputtopology(\"triangle\")] [numthreads(4, 1, 1)] void main(uint i : SV_GroupIndex, out vertices V v[4], out indices uint3 t[1]) {{
+                SetMeshOutputCounts(3, 1); float2 p = float2(-0.9 + (w[0].y % 61) * 0.029, -0.9 + (w[0].y / 61 % 61) * 0.029);
+                if (i < 3) {{ v[i].at = float4(p.x + 0.004 * (i == 1), p.y + 0.004 * (i == 2), 0.5, 1); v[i].r = float4(w[0].x & {}, 0, 0, 0); }} if (i == 0) t[0] = uint3(0, 1, 2); }}",
+            1 + other
+        )
+    };
+    let pixel = |other: u32| format!("float4 main(float4 at : SV_Position, float4 r : TEXCOORD0) : SV_Target {{ return r + {other}; }}");
+    let root = signature(d, true, [24, 24], false);
+    let onto = Onto::new(&gpu, [2048, 2048]);
+    let watch = Watch::new(&gpu);
+    let (Some(m0), Some(m1), Some(p0), Some(p1)) = (compiled("ms_6_6", &mesh(0)), compiled("ms_6_6", &mesh(1)), compiled("ps_6_6", &pixel(0)), compiled("ps_6_6", &pixel(1))) else { return };
+    let usual = (true, D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+    let states = [pipeline(d, &root, true, &m0, Some(&p0), true, usual), pipeline(d, &root, true, &m1, Some(&p1), true, usual)];
+    println!("ns of the card for a mesh draw whose number of groups the card reads, {DRAWS} draws");
+    // SAFETY: plain creations and lists of our own, run to their end; the buffer holds what the draws read.
+    unsafe {
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, ..Default::default() };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+        let mut calls: Option<ID3D12CommandSignature> = None;
+        d.CreateCommandSignature(&desc, None, &mut calls).unwrap();
+        let calls = calls.unwrap();
+        // Three sets of numbers: all nought; all one group; one group in every fifth (as in a frame of the game).
+        let numbers = committed(d, D3D12_HEAP_TYPE_DEFAULT, u64::from(DRAWS) * 36, D3D12_RESOURCE_FLAG_NONE);
+        let words: Vec<u8> = (0..3u32)
+            .flat_map(|set| (0..DRAWS).flat_map(move |i| [u32::from(set == 1 || (set == 2 && i % 5 == 0)), 1, 1]))
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        gpu.write_buffer(&numbers, 0, &words);
+        for (name, set, other) in [
+            ("one group each, the same pipeline", 1u64, false),
+            ("one group each, another pipeline before each", 1, true),
+            ("nothing, the same pipeline", 0, false),
+            ("nothing, another pipeline before each", 0, true),
+            ("one group in every fifth, the same pipeline", 2, false),
+            ("one group in every fifth, another pipeline before each", 2, true),
+        ] {
+            let mut least = f64::MAX;
+            for turn in 0..=TIMES {
+                let took = watch.time(
+                    |l| {
+                        onto.bind(l, true);
+                        l.ClearDepthStencilView(onto.at[1], D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+                        l.SetGraphicsRootSignature(&root);
+                        l.SetPipelineState(&states[0]);
+                    },
+                    |l| {
+                        for i in 0..DRAWS {
+                            if other {
+                                l.SetPipelineState(&states[(i % 2) as usize]);
+                            }
+                            l.SetGraphicsRoot32BitConstant(0, i + turn as u32, 0);
+                            l.SetGraphicsRoot32BitConstant(0, i, 1);
+                            l.ExecuteIndirect(&calls, 1, &numbers, (set * u64::from(DRAWS) + u64::from(i)) * 12, None, 0);
+                        }
+                    },
+                );
+                if turn > 0 {
+                    least = least.min(took[0] * 1e3 / f64::from(DRAWS));
+                }
+            }
+            println!("  {least:8.1}  {name}");
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
+/// Whether a large depth picture that draws have just written costs anything when it leaves the layout it is drawn into (a shadow atlas between its
+/// lists), beyond what such a barrier costs for a picture nothing wrote.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_written_depth_costs_to_leave() {
+    use super::barriers_cost::{Way, some};
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    // 200,000 small triangles all over the picture, each at a depth of its own.
+    let vertex = "float4 main(uint n : SV_VertexID) : SV_Position { uint t = n / 3, c = n % 3; uint h = t * 2654435761u; float2 o = float2(h & 1023, (h >> 10) & 1023) / 512.0 - 1.0; float2 k = float2(c == 1 ? 0.02 : 0, c == 2 ? 0.02 : 0); return float4(o + k, (h >> 20) / 4096.0, 1); }";
+    let Some(vertex) = compiled("vs_6_6", vertex) else { return };
+    let root = signature(d, false, [24, 24], false);
+    let flat = pipeline(d, &root, false, &vertex, None, false, (true, D3D12_COMPARISON_FUNC_LESS_EQUAL));
+    let watch = Watch::new(&gpu);
+    const ROUNDS: u32 = 8;
+    let drawn: Way = (D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
+    let drawn_any: Way = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
+    let home: Way = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+    let read: Way = (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+    for size in [[4096u32, 4096], [8192, 8192]] {
+        let onto = Onto::new(&gpu, size);
+        let depth = [onto._textures[1].clone()];
+        println!("ms of the card for {ROUNDS} rounds of a clear and 200,000 triangles into a depth of {}x{}:", size[0], size[1]);
+        let ways: [(&str, Option<(Way, Way, bool)>, bool); 6] = [
+            ("stays as it is drawn into", None, true),
+            ("home and back, with the one for everything (ours today)", Some((drawn_any, home, true)), true),
+            ("home and back, exactly", Some((drawn, home, false)), true),
+            ("to a layout for readers and back", Some((drawn, read, false)), true),
+            ("nothing drawn: stays", None, false),
+            ("nothing drawn: home and back (ours today)", Some((drawn_any, home, true)), false),
+        ];
+        let mut bare = [0.0f64; 2];
+        for (name, way, draws) in ways {
+            let mut least = f64::MAX;
+            for _ in 0..5 {
+                let took = watch.time(
+                    |l| {
+                        onto.bind(l, false);
+                        // SAFETY: plain settings of ours.
+                        unsafe {
+                            l.SetGraphicsRootSignature(&root);
+                            l.SetPipelineState(&flat);
+                        }
+                    },
+                    |l| {
+                        for _ in 0..ROUNDS {
+                            // SAFETY: a clear and a draw of ours into the depth that is bound.
+                            unsafe {
+                                if draws {
+                                    l.ClearDepthStencilView(onto.at[1], D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+                                    l.DrawInstanced(600_000, 1, 0, 0);
+                                }
+                            }
+                            if let Some((from, to, global)) = way {
+                                some(l, from, to, &depth, global);
+                                some(l, to, from, &depth, global);
+                            }
+                        }
+                    },
+                );
+                least = least.min(took[0] / 1000.0);
+            }
+            let base = &mut bare[usize::from(!draws)];
+            if way.is_none() {
+                *base = least;
+            }
+            println!("  {least:8.3} ({:+7.3}, {:+7.1} us a round)  {name}", least - *base, (least - *base) * 1000.0 / f64::from(ROUNDS));
         }
     }
     let said = gpu.complaints();

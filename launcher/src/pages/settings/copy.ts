@@ -167,10 +167,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   frame_rate: {
     label: 'Frame rate limit',
-    description: 'A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.',
+    description: 'Auto leaves the frame rate uncapped. VSync and frame pacing can still limit it.',
     impact: { CPU: 2 },
   },
-  frame_pacing: {
+  pace: {
     label: 'Smooth frame pacing',
     description: 'Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.',
     impact: { Latency: 1 },

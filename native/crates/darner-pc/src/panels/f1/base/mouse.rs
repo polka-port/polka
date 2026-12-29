@@ -302,7 +302,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "screenshot",
         aliases: &["screen_shot"],
         label: "Screenshot",
-        about: "Saves a screenshot as a PNG in the screenshots folder inside the Darner folder (HDR is turned into SDR). Works with mouse and keyboard on or off. F12 by default.",
+        about: "Saves a screenshot as a PNG in the screenshots folder inside the Polka folder (HDR is turned into SDR). Works with mouse and keyboard on or off. F12 by default.",
         default_text: "F12",
     },
     ControlMeta {

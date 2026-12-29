@@ -44,8 +44,8 @@ fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]: [u32; 2], 
 }
 
 fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) {
-    const PITCH: u32 = 256;
-    let from = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, u64::from(PITCH * height), D3D12_RESOURCE_FLAG_NONE);
+    let pitch = (width * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let from = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, u64::from(pitch * height), D3D12_RESOURCE_FLAG_NONE);
     let place = |r: &ID3D12Resource, kind, what| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer nobody releases.
         pResource: unsafe { std::mem::transmute_copy(r) },
@@ -58,12 +58,12 @@ fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32
         from.Map(0, None, Some(&mut p)).unwrap();
         for y in 0..height {
             for x in 0..width {
-                p.cast::<u8>().add((PITCH * y + 4 * x) as usize).cast::<u32>().write(texel(x, y));
+                p.cast::<u8>().add((pitch * y + 4 * x) as usize).cast::<u32>().write(texel(x, y));
             }
         }
         let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
-            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format as i32), Width: width, Height: height, Depth: 1, RowPitch: PITCH },
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format as i32), Width: width, Height: height, Depth: 1, RowPitch: pitch },
         };
         let to = place(into, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 });
         let of = place(&from, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rows });
@@ -255,6 +255,34 @@ fn a_window_without_buffers_for_its_own_queue_is_on_the_engine_s() {
 }
 
 #[test]
+fn window_constant_blocks_are_aligned_and_never_overlap() {
+    let mut used = std::collections::HashSet::new();
+    for n in 0..IN_THE_AIR as u32 {
+        for layer in [Some(Draws::Whole), Some(Draws::Scene), Some(Draws::Above), None] {
+            let at = WindowConstants::offset(n, layer).unwrap();
+            assert_eq!(at % WindowConstants::ALIGN, 0);
+            assert!(at + WindowConstants::ALIGN <= IN_THE_AIR * WindowConstants::STRIDE);
+            assert!(used.insert(at));
+        }
+    }
+    assert!(WindowConstants::offset(IN_THE_AIR as u32, None).is_err());
+    assert!(WindowConstants::offset(u32::MAX, Some(Draws::Whole)).is_err());
+}
+
+#[test]
+fn window_picture_and_interface_keep_their_own_slots() {
+    let mut held = std::collections::HashSet::new();
+    for n in 0..IN_THE_AIR as u32 {
+        let slot = Pass::pair_slot(n).unwrap();
+        assert!(held.insert(slot));
+        assert!(held.insert(slot + 1));
+        assert!(slot + 1 < 2 * IN_THE_AIR as u32);
+    }
+    assert!(Pass::pair_slot(IN_THE_AIR as u32).is_err());
+    assert!(Pass::pair_slot(u32::MAX).is_err());
+}
+
+#[test]
 fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let Some(gpu) = Gpu::get() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());
@@ -289,11 +317,11 @@ fn drawn(gpu: &Gpu, pass: &mut Pass, size: [u32; 2], format: DXGI_FORMAT, white:
 
 #[allow(clippy::too_many_arguments)]
 fn drawn_on(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, white: f32, under: &Tex, bright: bool, over: Option<&Tex>) -> Shot {
-    drawn_as(gpu, pass, canvas, format, white, under, bright, over, Draws::Whole)
+    drawn_as(gpu, pass, canvas, format, white, under, bright, over, Draws::Whole, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drawn_as(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, white: f32, under: &Tex, bright: bool, over: Option<&Tex>, draws: Draws) -> Shot {
+fn drawn_as(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, white: f32, under: &Tex, bright: bool, over: Option<&Tex>, draws: Draws, list: u32) -> Shot {
     let size = canvas.size;
     // SAFETY: a target of the test's with its view; lists run before anything goes.
     unsafe {
@@ -327,13 +355,46 @@ fn drawn_as(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, whi
             pinned: [0.0; 2],
         };
         gpu.run(|l| {
-            pass.draw(&gpu.device, l, 0, view, canvas, [under.title.width as u32, under.title.height], format, &laid, draws).unwrap();
+            pass.draw(&gpu.device, l, list, view, canvas, [under.title.width as u32, under.title.height], format, &laid, draws).unwrap();
             barrier(l, &target, Use::Target, Use::CopiedFrom);
             read = Some(read_back(&gpu.device, l, &target).unwrap());
         });
         let (bytes, rows) = read.unwrap();
         Shot { size, format, pitch: rows.RowPitch as usize, rows: mapped(&bytes).unwrap(), white }
     }
+}
+
+/// Three reused picture sets, five lists, then every possible list. Each
+/// synthetic draw finishes before we reuse its numbered pair.
+#[test]
+fn window_lists_alternate_pictures_and_a_hidden_interface() {
+    let Some(gpu) = Gpu::get() else {
+        eprintln!("window pair test skipped: no D3D12 device");
+        return;
+    };
+    const SIZE: [u32; 2] = [16, 8];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let colours = [0xff20_0000, 0xff00_4000, 0xff00_0080];
+    let pictures = [0, 1, 2].map(|i| texture(&gpu, &textures, 0x1000 + i * 0x1000, SIZE, 28, |_, _| colours[i]));
+    let over = texture(&gpu, &textures, 0x4000, SIZE, 28, |x, _| if x >= 8 { 0xffdc_be10 } else { 0 });
+    for table in [false, true] {
+        let mut pass = Pass::with_table(&gpu.device, table).unwrap();
+        pass.wanted = || PLAIN;
+        for lists in [5, IN_THE_AIR] {
+            for frame in 0..6 * lists {
+                let n = (frame % lists) as u32;
+                let i = frame % pictures.len();
+                let interface = (frame % 2 == 0).then_some(&*over);
+                let shot = drawn_as(
+                    &gpu, &mut pass, Canvas::of(SIZE, None), DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &pictures[i], false, interface, Draws::Whole, n,
+                );
+                assert_eq!(at(&shot, 3, 2), colours[i], "table {table}, frame {frame}, list {n}");
+                assert_eq!(at(&shot, 11, 2), if interface.is_some() { 0xffdc_be10 } else { colours[i] }, "table {table}, frame {frame}, list {n}");
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
 /// What Streamline is given: the picture without the interface, and the interface over it, are the picture of the window together.
@@ -359,7 +420,7 @@ fn the_interface_alone_over_the_picture_without_it_is_what_the_window_shows() {
     ] {
         pass.wanted = wanted;
         let [whole, scene, above] = [Draws::Whole, Draws::Scene, Draws::Above]
-            .map(|draws| drawn_as(&gpu, &mut pass, Canvas::of(size, None), DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, under, false, Some(&over), draws));
+            .map(|draws| drawn_as(&gpu, &mut pass, Canvas::of(size, None), DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, under, false, Some(&over), draws, 0));
         let (mut covered, mut free) = (0, 0);
         for (x, y) in (0..size[0]).flat_map(|x| (0..size[1]).map(move |y| (x, y))) {
             let [whole, scene, above] = [&whole, &scene, &above].map(|s| at(s, x, y).to_le_bytes().map(f32::from));
@@ -446,6 +507,75 @@ fn a_canvas_has_black_around_the_picture() {
     }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// A 1440p picture must never set a later 4K picture's bounds. Exercise
+/// the same list slots, formats and shader as the real window.
+#[test]
+fn the_window_keeps_all_3840_columns_after_a_1440p_frame() {
+    let Some(gpu) = Gpu::get() else {
+        eprintln!("4K window test skipped: no D3D12 device");
+        return;
+    };
+    let all = Textures::new(&gpu.device).unwrap();
+    let qhd = texture(&gpu, &all, 0x100, [2560, 1440], 28, |_, _| 0xff40_8050);
+    let full = texture(&gpu, &all, 0x200, [3840, 2160], 28, |x, y| match (x >= 2560, y >= 1440) {
+        (false, false) => 0xff35_4477,
+        (true, false) => 0xff80_2111,
+        (false, true) => 0xff71_3280,
+        (true, true) => 0xff15_3525,
+    });
+    let over = texture(&gpu, &all, 0x300, [3840, 2160], 28, |x, y| if x >= 3584 && y >= 2048 { 0xffee_ddcc } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    for i in 0..16 {
+        let n = (i / 2) % IN_THE_AIR as u32;
+        let wide = i % 2 == 1;
+        let with_ui = i % 4 == 3;
+        let (size, picture) = if wide { ([3840, 2160], &full) } else { ([2560, 1440], &qhd) };
+        let shot = drawn_as(
+            &gpu, &mut pass, Canvas::of(size, None), DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, picture, false, with_ui.then_some(&*over), Draws::Whole, n,
+        );
+        if wide {
+            for (x, y, wanted) in [
+                (2559, 1439, 0xff35_4477), (2560, 1439, 0xff80_2111), (2559, 1440, 0xff71_3280),
+                (2560, 1440, 0xff15_3525), (3839, 2159, if with_ui { 0xffee_ddcc } else { 0xff15_3525 }),
+            ] {
+                assert_eq!(at(&shot, x, y), wanted, "frame {i} at {x},{y}");
+            }
+        } else {
+            assert_eq!(at(&shot, 2559, 1439), 0xff40_8050, "frame {i}");
+        }
+    }
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn borderless_present_keeps_the_full_picture_and_interface_every_frame() {
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Textures::new(&gpu.device).unwrap();
+    let large = [48, 27];
+    let small = [32, 18];
+    let canvas = Canvas::for_window(large, Some(small), true);
+    let under = texture(&gpu, &textures, 0x100, large, 28, |x, y| match (x >= 24, y >= 15) {
+        (false, false) => 0xff00_00ff,
+        (true, false) => 0xff00_ff00,
+        (false, true) => 0xffff_0000,
+        (true, true) => 0xff40_8020,
+    });
+    let over = texture(&gpu, &textures, 0x200, large, 28, |x, y| if x >= 42 && y >= 21 { 0xffff_ffff } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    for i in 0..8 {
+        let with_ui = i % 2 != 0;
+        let shot = drawn_on(&gpu, &mut pass, canvas, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under, false, with_ui.then_some(&over));
+        assert_eq!(shot.size, small);
+        assert_eq!(at(&shot, 0, 0), 0xff00_00ff);
+        assert_eq!(at(&shot, 31, 0), 0xff00_ff00);
+        assert_eq!(at(&shot, 0, 17), 0xffff_0000);
+        assert_eq!(at(&shot, 31, 17), if with_ui { 0xffff_ffff } else { 0xff40_8020 });
+    }
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
 }
 
 /// A larger picture than the window is for: a pixel is the mean of what is under it, as light.
@@ -883,4 +1013,21 @@ fn streamline_shows_pictures_between_those_of_a_window() {
     assert!(said.is_empty(), "{}", said.join(" | "));
     assert!(streamline::generates(), "it was given up");
     assert!(shown[1] > 3 * (FRAMES - 60), "{shown:?}");
+}
+
+#[test]
+fn full_and_small_panels_keep_their_own_dimensions() {
+    let Some(gpu) = Gpu::get() else { return };
+    let mut sheets = Vec::new();
+    for (i, size) in [[404, 925], [358, 195], [404, 925]].into_iter().enumerate() {
+        let pane = Arc::new(panel([22, 22], size, i as u32));
+        let address = Sheet::of(&mut sheets, &gpu.device, &pane, i as u64).unwrap();
+        assert_eq!(address, Sheet::of(&mut sheets, &gpu.device, &pane, i as u64).unwrap());
+        assert_eq!(sheets.len(), 1);
+        let sheet = &mut sheets[0];
+        let bytes = gpu.read_buffer(&sheet.buffer, 0, 16 + 4 * pane.texels.len() as u64);
+        let words = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        assert!(words.eq(pane.at.into_iter().chain(size).chain(pane.texels.iter().copied())));
+        sheet.until = i as u64 + 1;
+    }
 }

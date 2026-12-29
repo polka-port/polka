@@ -11,8 +11,8 @@ impl Layout<'_> {
             match block {
                 Block::Header(version) => {
                     widgets::logo(&mut canvas, t, Point::new(r.x, r.y), ROW);
-                    let brand = TextStyle::new(Face::ItalicBlack, 15.0);
-                    let end = left(&mut canvas, r.x + ROW + 7.0, y, "POLKA", brand, t.fg);
+                    // (The mark alone: no word beside it.)
+                    let end = r.x + ROW;
                     let version = fit(version, VALUE, r.right() - end - 10.0);
                     right(&mut canvas, r.right(), y, &version, VALUE, t.muted);
                 }
@@ -120,7 +120,8 @@ fn resolution(c: &mut Canvas, t: &Theme, r: Rect, render: Option<([u32; 2], [u32
     if let Some(([w, h], [ow, oh])) = render {
         let from = fit(&format!("{w}×{h}"), VALUE, (end - r.x) * 0.5);
         let x = left(c, r.x, y, &from, VALUE, t.fg);
-        left(c, x, y, &fit(&format!(" to {ow}×{oh}"), LABEL, end - x), LABEL, t.muted);
+        let to = if [w, h] == [ow, oh] { " native".to_owned() } else { format!(" to {ow}×{oh}") };
+        left(c, x, y, &fit(&to, LABEL, end - x), LABEL, t.muted);
     }
 }
 

@@ -125,6 +125,7 @@ impl Recorder {
             let [lit, again] = LIT.map(|entry| seen(1, entry, true).map(|t| t.0));
             let lit = lit.zip(again).filter(|(a, b)| a.id == b.id && a.id != samples.id).ok_or_else(|| missing("what the engine writes is"))?.0;
             let (exposure, _) = seen(0, EXPOSURE, false).ok_or_else(|| missing("how bright the picture is taken is"))?;
+            let depth_seen = seen(DEPTH.0, DEPTH.1, false).map(|d| d.0);
             let now = r.space.frames();
             let rays = held(&RAYS).as_ref().filter(|(frame, _)| now.abs_diff(*frame) <= 1).and_then(|(_, t)| t.upgrade()).ok_or_else(|| missing("whose the rays are is"))?;
             let of = size(&lit);
@@ -156,12 +157,32 @@ impl Recorder {
             }
 
             let mut done = Err("there is no list".to_owned());
-            let all = [samples.clone(), material.clone(), exposure.clone(), rays.clone(), lit.clone()];
+            let mut all = vec![samples.clone(), material.clone(), exposure.clone(), rays.clone(), lit.clone()];
+            // Our own cleaner right behind it, with the depth every program can read and what the rays' dispatch said of the camera.
+            let cleaned = clean::on().then(|| {
+                let depth = depth_seen.clone().filter(|depth| size(depth) == of).ok_or_else(|| missing("depth is"))?;
+                let (view, far) = clean::told(of, now);
+                Ok::<_, String>((depth, view.ok_or_else(|| missing("the camera of the rays is"))?, far))
+            });
+            if let Some(Ok((depth, _, far))) = &cleaned {
+                all.push(depth.clone());
+                all.extend(far.clone());
+            }
             let l = Lit { samples: &samples, rays: &rays, material: (&material, format), exposure: &exposure, lit: &lit, scales: at, words };
+            let mut clean = Ok(());
             self.aside(&all, |list| {
                 rays::barrier(list);
                 done = record(&r.device, list, &l);
+                if let (Ok(()), Some(Ok((depth, view, far)))) = (&done, &cleaned) {
+                    let c = clean::Clean { lit: &lit, rays: &rays, surface: clean::Surface::Solid { material: (&material, format, mapping), depth }, far: far.as_deref(), view: *view, frame: now };
+                    clean = clean::record(r, list, &c);
+                }
             });
+            if let Some(why) = cleaned.and_then(Result::err).or(clean.err()) {
+                clean::failed(&why);
+            } else if clean::on() && done.is_ok() {
+                clean::works();
+            }
             done
         }
     }

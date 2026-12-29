@@ -18,17 +18,46 @@ const SAID: Duration = Duration::from_secs(5);
 static MOST: AtomicU32 = AtomicU32::new(0);
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
+/// Frames in a row, up to the last, with too few draws for the world.
+static SMALL: AtomicU32 = AtomicU32::new(0);
+/// So many of them are a menu and not a moment of the world with little in sight. (Half of [`WORLD`] is the line: a menu has a few hundred draws.)
+const SMALL_IN_A_ROW: u32 = 10;
+const MENU_RATE: u32 = 80;
 
 /// At most so many frames a second from here on; none: as many as the engine likes.
 pub fn limit(most: Option<u32>) {
     MOST.store(most.unwrap_or(0), Relaxed);
 }
 
+pub(super) fn requested_limit() -> Option<u32> {
+    Some(MOST.load(Relaxed)).filter(|&n| n > 0)
+}
+
 pub(crate) fn most() -> Option<u32> {
     if super::idle::rests() {
         return Some(super::idle::RATE);
     }
-    Some(MOST.load(Relaxed)).filter(|&n| n > 0)
+    let most = requested_limit();
+    match menu_rate().filter(|_| in_a_menu()) {
+        Some(menu) => Some(most.map_or(menu, |most| most.min(menu))),
+        None => most,
+    }
+}
+
+/// Frames a second while a menu, a film or a loading picture is shown, whatever the player's cap (`POLKA_MENU_RATE`, 0: no such cap): hundreds
+/// of them a second there only heat the card.
+fn menu_rate() -> Option<u32> {
+    static RATE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| {
+        let rate = std::env::var("POLKA_MENU_RATE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(MENU_RATE);
+        tracing::info!("PC renderer: menus, films and loading pictures: {}", if rate > 0 { format!("{rate} frames a second at the most") } else { "no cap of their own".into() });
+        Some(rate).filter(|&r| r > 0)
+    })
+}
+
+/// The world is not drawn: it has not been yet, or the last frames all had too few draws for it.
+pub(super) fn in_a_menu() -> bool {
+    !IN_THE_WORLD.load(Relaxed) || SMALL.load(Relaxed) >= SMALL_IN_A_ROW
 }
 
 /// All draws since the start, up to the frame that ended last.
@@ -60,6 +89,11 @@ pub(super) fn ends(draws: u64) {
     super::awake::frame(its);
     if its >= WORLD {
         IN_THE_WORLD.store(true, Relaxed);
+    }
+    if its >= WORLD / 2 {
+        SMALL.store(0, Relaxed);
+    } else if SMALL.load(Relaxed) < SMALL_IN_A_ROW {
+        SMALL.fetch_add(1, Relaxed);
     }
 }
 
@@ -151,8 +185,12 @@ pub(super) fn shown() {
         SHOWN.one(took);
         if world_drawn() {
             crate::engine::jobs::frame(took);
-            if let Some([used, room, _]) = super::card::memory() {
+            let memory = super::card::for_detail();
+            if let Some([used, room]) = memory {
                 crate::system::breath::tick(used, room);
+            }
+            if let Some(target) = watched_target() {
+                rate.vram.note(memory.map(|[used, _]| used), target);
             }
         }
         let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn());
@@ -172,6 +210,7 @@ pub(super) fn shown() {
         let behind = if in_front() { "" } else { "; the game's window is not in front" };
         tracing::info!("{past}{all}{}{behind}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         slow.iter().for_each(|long| tracing::info!("{long}"));
+        past.vram.report();
         super::driver_threads::line();
         if world_drawn() {
             crate::system::profile::begins();
@@ -237,6 +276,57 @@ pub fn last_minute() -> Vec<f32> {
     SHOWN.last_minute()
 }
 
+/// Record peaks using the query already needed by the streaming system.
+/// A benchmark can watch the same line even with placement disabled.
+fn watched_target() -> Option<u64> {
+    static WATCH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    WATCH.get_or_init(|| {
+        let value = std::env::var("POLKA_VRAM_STATS_MB").ok()?;
+        let target = super::limit::from_launcher(&value);
+        if target.is_none() {
+            tracing::warn!("POLKA_VRAM_STATS_MB={value}: expected a target in MiB, at least 512, that fits in bytes");
+        }
+        target
+    }).or_else(super::limit::target_mib)
+}
+
+#[derive(Default)]
+struct VramWindow {
+    target: u64,
+    frames: u32,
+    missing: u32,
+    over: u32,
+    sum: u64,
+    peak: u64,
+}
+
+impl VramWindow {
+    fn note(&mut self, local: Option<u64>, target: u64) {
+        if self.target != target {
+            *self = Self { target, ..Self::default() };
+        }
+        let Some(used) = local else {
+            self.missing += 1;
+            return;
+        };
+        self.frames += 1;
+        self.sum += used;
+        self.peak = self.peak.max(used);
+        self.over += u32::from(used > (target << 20));
+    }
+
+    fn report(&self) {
+        if self.frames > 0 {
+            tracing::info!(
+                "process VRAM: mean {} MiB, peak {} bytes, {} of {} world frames over {} MiB, {} unsampled",
+                (self.sum / u64::from(self.frames)) >> 20, self.peak, self.over, self.frames, self.target, self.missing
+            );
+        } else if self.missing > 0 {
+            tracing::warn!("process VRAM: no local usage reading in {} world frames", self.missing);
+        }
+    }
+}
+
 /// How fast frames come.
 struct Rate {
     since: Instant,
@@ -249,6 +339,7 @@ struct Rate {
     usual: Duration,
     long: u32,
     slow: Slow,
+    vram: VramWindow,
 }
 
 /// Some seconds of frames.
@@ -258,6 +349,7 @@ struct Past {
     longest: Duration,
     long: u32,
     draws: u64,
+    vram: VramWindow,
 }
 
 impl std::fmt::Display for Past {
@@ -270,7 +362,7 @@ impl std::fmt::Display for Past {
 
 impl Rate {
     fn from(now: Instant, usual: Duration, drawn: u64) -> Rate {
-        Rate { since: now, last: now, drawn, frames: 0, longest: Duration::ZERO, usual, long: 0, slow: Slow::default() }
+        Rate { since: now, last: now, drawn, frames: 0, longest: Duration::ZERO, usual, long: 0, slow: Slow::default(), vram: VramWindow::default() }
     }
 
     /// Another frame, with so many draws since the start; what the last seconds were like, if it is time to say so.
@@ -285,14 +377,17 @@ impl Rate {
         if gone < SAID || self.frames == 0 {
             return None;
         }
-        let past = Past { frames: self.frames, gone, longest: self.longest, long: self.long, draws: drawn.saturating_sub(self.drawn) };
+        let past = Past {
+            frames: self.frames, gone, longest: self.longest, long: self.long, draws: drawn.saturating_sub(self.drawn),
+            vram: std::mem::take(&mut self.vram),
+        };
         *self = Rate { slow: std::mem::take(&mut self.slow), ..Rate::from(now, gone / past.frames, drawn) };
         Some(past)
     }
 }
 
 /// Whether the window in front is one of this process.
-fn in_front() -> bool {
+pub(super) fn in_front() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId};
     let mut process = 0;
@@ -314,6 +409,24 @@ fn in_front() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn six_gib_stats_include_one_byte_over_and_do_not_hide_missing_samples() {
+        let mut window = VramWindow::default();
+        let line = 6u64 << 30;
+        for value in [Some(line - 1), None, Some(line), Some(line + 1)] {
+            window.note(value, 6144);
+        }
+        assert_eq!((window.frames, window.over, window.missing), (3, 1, 1));
+        assert_eq!((window.sum, window.peak), (3 * line, line + 1));
+        window.note(Some(line), 8192);
+        assert_eq!((window.frames, window.over, window.missing, window.peak), (1, 0, 0, line));
+        let now = Instant::now();
+        let mut rate = Rate::from(now, Duration::ZERO, 0);
+        rate.vram = window;
+        let past = rate.one(now + SAID, 123).expect("the first interval");
+        assert_eq!((past.vram.peak, rate.vram.peak), (line, 0));
+    }
 
     #[test]
     fn the_rate_is_said_every_few_seconds_with_the_longest_frame() {

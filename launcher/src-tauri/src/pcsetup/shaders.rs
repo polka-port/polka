@@ -46,10 +46,8 @@ fn environment_override() -> Option<PathBuf> {
 
 type KnownFiles = [(u64, &'static str)];
 
-/// The lighting-tile shaders of releases before v0.9.0 that polka-core.exe refuses
-/// to start with: the files of `LEGACY_TILE_DXIL` in
-/// `crates/larp-gpu/src/shader_replace.rs`, here by size and SHA-256. The
-/// runtime stays the judge. This only finds out early, and says which folder.
+/// Fingerprints of pre-0.9.0 lighting shaders used by the old standalone
+/// loader. Keep these for diagnosing folders carried over from past installs.
 const OLD_TILE_SHADERS: &KnownFiles = &[
     (300_020, "1f3ccd52ec2410d679d327a257cc652f4adbe89b1ad9ca2585eaf2d323234198"), // 1250dc0656b3c091
     (40_456, "b55732c13a2772c315a1decba02280781c14af5360dac84f93b36d71ef6c0526"), // 17829ac71aab4e8d
@@ -362,21 +360,17 @@ mod tests {
     }
 
     #[test]
-    fn old_tile_table_follows_the_runtime() {
-        // `(size, "digest"), // shader` in the same order on both sides. The
-        // digests differ by design: BLAKE3 there, SHA-256 here.
-        let rows = |source: &'static str, table: &str| -> Vec<(u64, &'static str)> {
-            let table = source.split_once(table).unwrap().1.split_once("];").unwrap().0;
-            let row = |line: &'static str| {
-                let size = line.trim().strip_prefix('(')?.split_once(',')?.0;
-                Some((size.replace('_', "").parse().ok()?, line.split_once("// ")?.1.trim()))
-            };
-            table.lines().filter_map(row).collect()
-        };
-        let runtime = rows(include_str!("../../../../crates/larp-gpu/src/shader_replace.rs"), "const LEGACY_TILE_DXIL");
-        assert_eq!(runtime.len(), OLD_TILE_SHADERS.len());
-        assert_eq!(rows(include_str!("shaders.rs"), "const OLD_TILE_SHADERS"), runtime);
-        assert!(OLD_TILE_SHADERS.iter().zip(&runtime).all(|(old, row)| old.0 == row.0 && old.1.len() == 64));
+    fn archived_lighting_shaders_have_valid_sizes_and_distinct_digests() {
+        // Sixteen originals and three variants. These are legacy files,
+        // not the native renderer's pack.
+        assert_eq!(OLD_TILE_SHADERS.len(), 19);
+        let mut seen = std::collections::HashSet::new();
+        for &(bytes, hex) in OLD_TILE_SHADERS {
+            assert!(bytes > 0 && bytes % 4 == 0);
+            assert_eq!(hex.len(), 64);
+            assert!(hex.bytes().all(|ch| ch.is_ascii_hexdigit()));
+            assert!(seen.insert(hex));
+        }
     }
 
     #[test]

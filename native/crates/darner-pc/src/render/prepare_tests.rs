@@ -24,6 +24,18 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     assert!(!ready(b"a card").is(), "nobody looked yet");
     ready(b"a card").say(None).unwrap();
     assert!(ready(b"a card").is() && !ready(b"another driver").is());
+    assert!(ready(b"a card").with_gather_rows(false).is());
+    assert!(!ready(b"a card").with_gather_rows(true).is());
+    ready(b"a card").with_gather_rows(true).say(None).unwrap();
+    assert!(ready(b"a card").with_gather_rows(true).is());
+    assert!(!ready(b"a card").is());
+    assert!(!ready(b"a card").with_pairs(true).with_gather_rows(true).is());
+    ready(b"a card").say(None).unwrap();
+    assert!(ready(b"a card").with_pairs(false).is());
+    assert!(!ready(b"a card").with_pairs(true).is());
+    ready(b"a card").with_pairs(true).say(None).unwrap();
+    assert!(!ready(b"a card").is() && ready(b"a card").with_pairs(true).is());
+    ready(b"a card").say(None).unwrap();
     // Windows keeps its half for one path, however that is written.
     assert!(from(r"d:\games\vi\LARP.exe", b"a card").is() && !from(r"D:\Games\Other\larp.exe", b"a card").is());
     // More is kept than then: that is as good. Less: somebody deleted it.
@@ -101,6 +113,21 @@ fn how_long_it_takes_follows_the_last_half_minute() {
     // Nothing done for long: nobody knows.
     let mut speed = Speed::default();
     assert_eq!((speed.left(began, far(5, 10)), speed.left(began + Duration::from_secs(9), far(5, 10))), (None, None));
+}
+
+#[test]
+fn low_commit_preparation_finishes_each_job_once_and_can_stop() {
+    let active = AtomicUsize::new(0);
+    let hits: Vec<_> = (0..20).map(|_| AtomicUsize::new(0)).collect();
+    let run = |i: usize| {
+        assert_eq!(active.fetch_add(1, Relaxed), 0);
+        hits[i].fetch_add(1, Relaxed);
+        std::thread::sleep(Duration::from_millis(1));
+        active.fetch_sub(1, Relaxed);
+    };
+    assert!(each_limited(hits.len(), 6, &mut |_| true, &run, &|| Some(959 << 20)));
+    assert!(hits.iter().all(|n| n.load(Relaxed) == 1));
+    assert!(!each_limited(1_000_000, 6, &mut |_| false, &|_| std::thread::sleep(Duration::from_millis(1)), &|| Some(0)));
 }
 
 #[test]

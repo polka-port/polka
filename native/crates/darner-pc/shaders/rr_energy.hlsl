@@ -123,6 +123,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     }
     GroupMemoryBarrierWithGroupSync();
 
+    // Only the central 16x16 can write. Avoid loading its halo on empty tiles.
+    bool own = dtid.x < width && dtid.y < height && traced(rays[dtid.xy]);
+    if (WaveActiveAnyTrue(own) && WaveIsFirstLane())
+        InterlockedOr(tile_has_traced, 1u);
+    GroupMemoryBarrierWithGroupSync();
+    if (tile_has_traced == 0u || !valid_params)
+        return;
+
     // 32 x 32 points: how bright and rough they are, and which way they face. Moved by 8, so that the first one of a thread is its own.
     float3 own_rgb = 0.0;
     [unroll]
@@ -136,12 +144,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
             float2 yr = float2(0.0, -1.0);
             uint npack = 0u;
             if (inside) {
-                if (traced(rays[uint2(coord)])) {
+                if ((ox == 0u && oy == 0u) ? own : traced(rays[uint2(coord)])) {
                     float3 c = samples[uint2(coord)].rgb;
                     c = select(isfinite(c), max(c, 0.0), 0.0);
                     if (ox == 0u && oy == 0u) {
                         own_rgb = c;
-                        tile_has_traced = 1u;
                     }
                     float4 mat = material(uint2(coord));
                     uint3 b = uint3(saturate(mat.rgb) * 255.0 + 0.5);
@@ -154,11 +161,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
         }
     }
     GroupMemoryBarrierWithGroupSync();
-
-    // (Nothing traced here: the engine's stays.)
-    if (tile_has_traced == 0u) {
-        return;
-    }
 
     // The second weight of the 24 x 24 in the middle, and the mean of the first for our own 16 x 16.
     for (uint idx = tid; idx < 576u; idx += 256u) {
@@ -184,18 +186,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
         uint start = h0 % 81u;
         uint stride = 11u + 3u * ((h0 >> 8) & 15u);
 
+        uint next = start;
         for (uint step = 0u; step < 81u && cnt < group_size; ++step) {
-            uint k = (start + step * stride) % 81u;
-            if (k == 40u)
-                continue;
+            uint k = next;
+            next += stride;
+            if (next >= 81u) next -= 81u;
+
             int dy = int(k / 9u) - 4;
             int dx = int(k % 9u) - 4;
             uint nx = uint(int(lx) + dx);
             uint ny = uint(int(ly) + dy);
             float2 yrn = tile_yr[ny * 32u + nx];
-            if (yrn.y < 0.0 || abs(yrn.y - r0) > max_rough_diff)
-                continue;
-            if (dot(unpack_n10(tile_n[ny * 32u + nx]), n0) < NORMAL_DOT_MIN)
+            if (k == 40u || yrn.y < 0.0 || abs(yrn.y - r0) > max_rough_diff ||
+                dot(unpack_n10(tile_n[ny * 32u + nx]), n0) < NORMAL_DOT_MIN)
                 continue;
             float w1n = 1.0 / (1.0 + s1 * yrn.x);
             sum_wy += w1n * yrn.x;
@@ -211,7 +214,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     GroupMemoryBarrierWithGroupSync();
 
     // The mean of the second over the window, and the point's own sample by its weights.
-    if (!valid_params || dtid.x >= width || dtid.y >= height)
+    if (!own)
         return;
     uint lx = gtid.x + 8u;
     uint ly = gtid.y + 8u;
@@ -227,8 +230,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     int wr = int(min(win_radius, 4u));
     float sum_w2 = 0.0;
     float cnt_w2 = 0.0;
-    for (int dy = -wr; dy <= wr; ++dy) {
-        for (int dx = -wr; dx <= wr; ++dx) {
+    [unroll] for (int dy = -wr; dy <= wr; ++dy) {
+        [unroll] for (int dx = -wr; dx <= wr; ++dx) {
             float w2n = w2_tile[(uint(int(wy) + dy)) * 24u + (uint(int(wx) + dx))];
             if (w2n <= 0.0)
                 continue;

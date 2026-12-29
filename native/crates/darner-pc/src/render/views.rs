@@ -332,9 +332,17 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 }
 
 /// What a slot's view shows, alive as long as the slot says so.
+/// What a view of a texture of ours was asked for with ([`Views::own`]): it is asked for once more when that texture goes to rest.
+#[derive(Clone, Copy)]
+struct Own {
+    object: usize,
+    words: Option<[u32; 10]>,
+    unordered: bool,
+}
+
 #[derive(Clone)]
 enum Keep {
-    Ours(Arc<Tex>),
+    Ours(Arc<Tex>, Own),
     File(FileTexture),
 }
 
@@ -345,11 +353,17 @@ const LONG: u64 = 10_000;
 
 /// What a slot waits for ([`Views::waits`]): a texture of the files is on its way to it, that is worth waiting for (nobody has in vain), and it is one
 /// the title writes itself. Above these the slot counts what came to it.
-const COMING: u8 = 1;
-const WORTH: u8 = 2;
-const WRITTEN: u8 = 4;
-const CAME: u8 = 8;
-const COUNTED: u8 = u8::MAX / CAME + 1;
+const COMING: u32 = 1;
+const WORTH: u32 = 2;
+/// Above those two bits: up to which of the title's writes the slot shows one the title writes itself (`written` of [`Seen::Here`], but for its
+/// highest bits). (From Tequila's native `render/views.rs`, its pull request 138, GPL-3.0-or-later.)
+const WRITTEN: u32 = 4;
+
+/// Whether who came when the title had written `asked` times (`None`: it is no texture the title writes) need not wait at a slot with these bits.
+fn has_come(waits: u32, asked: Option<u32>) -> bool {
+    // (The difference of two numbers without their highest bits, less than zero in its upper half.)
+    waits & COMING == 0 || asked.is_some_and(|n| (waits / WRITTEN * WRITTEN).wrapping_sub(n.wrapping_mul(WRITTEN)) as i32 >= 0)
+}
 
 /// A slot that shows a texture of the files' kind.
 /// A view of a texture of ours nothing was done with yet: the slot shows nothing, in its turn `turn`.
@@ -453,7 +467,7 @@ pub(crate) struct Views {
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
-    waits: Box<[AtomicU8]>,
+    waits: Box<[AtomicU32]>,
     /// The handle whose texture came to a slot last ([`Self::streamed`]): what is hurried when the slot is waited for.
     handles: Box<[AtomicU64]>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
@@ -511,7 +525,7 @@ impl Views {
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
-            waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
+            waits: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             handles: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             old: Mutex::new(VecDeque::new()),
@@ -735,6 +749,7 @@ impl Views {
             nothing();
             return false;
         };
+        self.space.given(usize::from(Self::of_ring(slot)), v.address, v.own_bytes());
         let mut room = self.space.room(v.address);
         if element == 12
             && at % 12 != 0
@@ -892,7 +907,7 @@ impl Views {
         }
     }
 
-    fn texture(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool) {
+    pub(super) fn texture(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool) {
         for h in [&self.plain, &self.seen] {
             // SAFETY: a view of a live texture (the slot keeps it), in our own heap.
             unsafe {
@@ -1026,7 +1041,7 @@ impl Views {
         // (Most show buffers, or a file's texture that is gone already.)
         match self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).get(&place) {
             None => return,
-            Some(Keep::Ours(t)) if Arc::strong_count(t) == 1 => {
+            Some(Keep::Ours(t, _)) if Arc::strong_count(t) == 1 => {
                 self.counts.ended.fetch_add(1, Relaxed);
                 self.counts.ended_bytes.fetch_add(t.bytes, Relaxed);
             }
@@ -1045,7 +1060,7 @@ impl Views {
     pub(crate) fn let_go_of(&self, these: &HashSet<u32>) {
         // Copies of views that were made for a draw may show them too.
         self.went.fetch_add(1, Relaxed);
-        let is = |k: &Keep| matches!(k, Keep::Ours(t) if these.contains(&t.id));
+        let is = |k: &Keep| matches!(k, Keep::Ours(t, _) if these.contains(&t.id));
         let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| is(k)).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
         for slot in slots {
@@ -1317,6 +1332,16 @@ impl Views {
         Some((v.address, v.own_bytes()))
     }
 
+    /// Only a file-backed 2D view of the uploaded top level can identify a
+    /// material. An array, partial view or anonymous render target cannot.
+    pub(super) fn ntc_picture(&self, slot: u32) -> Option<(blake3::Hash, u32)> {
+        if slot == 0 || slot >= TITLE || Self::of_ring(slot) { return None; }
+        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let Keep::File(t) = shard.get(&slot)? else { return None };
+        if t.words[1] != 4 || t.words[4] != 0 { return None; }
+        Some((t.identity.as_ref()?.get()?, t.words[0]))
+    }
+
     /// The texture a slot's view really shows. (A slot of the ring does not say.)
     pub(super) fn texture_shown(&self, slot: u32) -> Option<(Option<Arc<Tex>>, ID3D12Resource)> {
         if Self::of_ring(slot) {
@@ -1324,7 +1349,7 @@ impl Views {
         }
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&slot).map(|k| match k {
-            Keep::Ours(t) => (Some(t.clone()), t.resource.clone()),
+            Keep::Ours(t, _) => (Some(t.clone()), t.resource.clone()),
             Keep::File(t) => (None, t.resource().clone()),
         })
     }
@@ -1336,7 +1361,7 @@ impl Views {
         }
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&slot).map(|k| match k {
-            Keep::Ours(t) => format!("tex{}", t.id),
+            Keep::Ours(t, _) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
         })
     }
@@ -1441,6 +1466,33 @@ impl Views {
     }
 
     /// A view of a texture the game draws into.
+    /// These textures of ours (by their numbers) were taken from their objects because they rest ([`super::rest`]): what shows one shows nothing, and
+    /// waits for the next as for a first one ([`Self::born`]). (Lists on their way may show it still: it is kept for those as any other. From
+    /// Tequila's native `render/views.rs`, its pull request 135, GPL-3.0-or-later.)
+    pub(crate) fn rest(&self, these: &HashSet<u32>) {
+        // Copies of views that were made for a draw may show them too.
+        self.went.fetch_add(1, Relaxed);
+        let own = |k: &Keep| match k {
+            Keep::Ours(t, own) if these.contains(&t.id) => Some(*own),
+            _ => None,
+        };
+        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| own(k).is_some()).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
+        for slot in slots {
+            {
+                let _making = self.places.making(slot);
+                // (Somebody may have written another view there meanwhile.)
+                let Some(own) = shard(slot).get(&slot).and_then(own) else { continue };
+                match resources::what(own.object) {
+                    Some(What::Texture { desc, .. }) => self.own(slot, own.object, &desc, own.words.as_ref(), own.unordered),
+                    // (The object is on its way out: its places are emptied by whoever has them.)
+                    _ => continue,
+                }
+            }
+            self.tell_borrowers(slot);
+        }
+    }
+
     pub(super) fn own(&self, slot: u32, object: usize, shape: &[u32; 14], words: Option<&[u32; 10]>, unordered: bool) {
         self.counts.ours.fetch_add(1, Relaxed);
         let mut tex = self.textures.fitting(object, shape);
@@ -1467,10 +1519,11 @@ impl Views {
                 return nothing();
             }
         }
+        let asked = words.copied();
         match tex.as_ref().and_then(|t| t.view(words, unordered)) {
             Some((words, part)) => {
                 let tex = tex.expect("it has a view");
-                self.turn(slot, Some(Keep::Ours(tex.clone())));
+                self.turn(slot, Some(Keep::Ours(tex.clone(), Own { object, words: asked, unordered })));
                 self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
             }
             None => {
@@ -1504,7 +1557,7 @@ impl Views {
             return;
         }
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
-        self.waits[slot as usize].fetch_and(!WRITTEN, Release);
+        self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
         self.handles[slot as usize].store(handle, Relaxed);
         let now = self.files.view(handle, slot, turn, words);
         if matches!(now, Seen::Here { what: None, .. }) {
@@ -1516,19 +1569,16 @@ impl Views {
     /// The slot shows what there is of its texture just now, or waits for it.
     fn see(&self, slot: u32, now: Seen) {
         match now {
-            Seen::Here { what, coming } => self.show(slot, what, coming),
+            Seen::Here { what, coming, written } => self.show(slot, what, coming, written),
             // (Until then it shows what it did: as a rule the same texture with fewer levels.)
-            Seen::Coming => self.waits_for(slot, true),
-            Seen::Nothing => self.show(slot, None, false),
+            Seen::Coming => self.waits_for(slot, true, 0),
+            Seen::Nothing => self.show(slot, None, false, 0),
         }
     }
 
     /// Something came to the slot: whether it waits for more.
-    fn waits_for(&self, slot: u32, coming: bool) {
-        let waits = &self.waits[slot as usize];
-        let w = waits.load(Relaxed);
-        let came = (w / CAME + 1) % COUNTED * CAME;
-        waits.store(came | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
+    fn waits_for(&self, slot: u32, coming: bool, written: u32) {
+        self.waits[slot as usize].store(written.wrapping_mul(WRITTEN) | if coming { COMING | WORTH } else { 0 }, Release);
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
@@ -1544,7 +1594,7 @@ impl Views {
     }
 
     /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
-    fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
+    fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool, written: u32) {
         match &what {
             Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
             None => self.null(slot, 4),
@@ -1556,7 +1606,7 @@ impl Views {
                 None => shard.remove(&slot),
             }
         };
-        self.waits_for(slot, coming);
+        self.waits_for(slot, coming, written);
         if let Some(k) = before {
             self.past(k);
         }
@@ -1574,10 +1624,9 @@ impl Views {
     pub(crate) fn bring(&self, slot: u32) {
         let began = Instant::now();
         let waits = &self.waits[slot as usize];
-        let first = waits.load(Acquire) / CAME;
-        // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
-        // behind it was not: nobody waits for a third.)
-        let there = |w: u8| w & COMING == 0 || w & WRITTEN != 0 && (w / CAME + COUNTED - first) % COUNTED >= 2;
+        // (One the title writes itself may be written faster than it is brought: what was written before we came is enough.)
+        let asked = self.files.asked(self.handles[slot as usize].load(Relaxed));
+        let there = |w: u32| has_come(w, asked);
         if !there(waits.load(Acquire)) {
             self.files.hurry(self.handles[slot as usize].load(Relaxed));
         }
@@ -1778,7 +1827,7 @@ impl Shows for Views {
     fn awaited(&self, slot: u32, turn: u32, now: &dyn Fn() -> bool) {
         let _making = self.places.making(slot);
         if self.there(slot, turn) && now() {
-            self.waits[slot as usize].fetch_or(COMING | WORTH | WRITTEN, Release);
+            self.waits[slot as usize].fetch_or(COMING | WORTH, Release);
         }
     }
 }

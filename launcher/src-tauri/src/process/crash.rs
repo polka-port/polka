@@ -208,17 +208,21 @@ pub(super) fn classify(
         archive: diagnostics.archive_hint(Kind::Play, code).is_some(),
         low_memory: diagnostics.low_memory_crash(Kind::Play, code, tail),
         watchdog: matches!(fault, ACCESS | 0x8000_0003)
-            && site.is_some_and(|(name, offset)| {
-                name.starts_with("larp-image-")
-                    && name.ends_with(".dll")
-                    && matches!(offset, 0x2215c35 | 0x23cf683)
-            }),
+            && super::watchdog_site(site),
     };
     let &Rule(id, _, confidence, likely_cause, steps) = RULES
         .iter()
         .find(|rule| rule.1(&evidence))
         .expect("fallback rule");
     let mut next_steps = steps.to_vec();
+    if id == "watchdog" && diagnostics.low_commit.is_some_and(|at| at.elapsed().as_secs() <= 45) {
+        next_steps = vec![
+            "Less than 1 GiB of commit headroom was reported near the stall.",
+            if crate::platform::WRAPPED { "Check available RAM and swap in System." }
+            else { "Check free disk space and the Windows paging file before retrying." },
+            "Close memory-intensive apps.",
+        ];
+    }
     if id == "amd-compiler" && vendor == Some(0x1002) {
         next_steps.insert(0, "Check for an AMD Radeon driver update.");
     }
@@ -526,6 +530,21 @@ mod tests {
         assert_eq!((crash.exit_code, crash.exception_code), (Some(FAST_FAIL), Some(ACCESS)));
         assert_eq!(crash.faulting_module.as_deref(), Some("nvwgf2umx.dll"));
         assert_eq!(crash.faulting_offset, Some(0x460be7));
+    }
+
+    #[test]
+    fn native_watchdog_uses_recent_commit_telemetry_without_claiming_a_system_crash() {
+        let av = "larp: unhandled exception 0xc0000005 at darner.exe+0x23cf683 (write 0x0: nothing mapped there)";
+        let mem = "2026-12-28T18:44:13.207977Z  INFO darner_pc::system::scarce: system: the PC is short of memory: what is only kept for later goes back (7173 MiB free, 959 MiB more could be promised)";
+        let c = card(ACCESS, &[av, "  #1  darner.exe+0x2215c35", mem], None);
+        assert_eq!(c.id, "watchdog");
+        assert!(c.message().contains("commit headroom"), "{}", c.message());
+        assert!(!c.message().contains("Try Play again"));
+        assert_eq!(card(ACCESS, &[&av.replace("darner.exe", "other.exe"), mem], None).id, "access");
+        assert_eq!(card(ACCESS, &[&av.replace("23cf683", "23cf684")], None).id, "access");
+        assert!(!card(ACCESS, &[mem, &mem.replace("959", "4999"), av], None).message().contains("commit headroom"));
+        assert!(!card_from(ACCESS, [("stderr", av), ("stdout", mem)], None).message().contains("commit headroom"));
+        assert_eq!(card(ACCESS, &[&av.replace("23cf683", "2215c35")], None).id, "watchdog");
     }
 
     #[test]

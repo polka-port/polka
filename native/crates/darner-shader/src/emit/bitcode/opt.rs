@@ -148,6 +148,7 @@ pub const DEFAULT: u32 = ALL & !MORE & !LICM & !GUARDS;
 
 mod guards;
 mod lean;
+mod live_pixels;
 mod more;
 mod moon;
 mod road;
@@ -663,6 +664,21 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
+    /// Folded mesh programs may still contain the console loop over the
+    /// keys in one wave. Only the first-lane comparisons may vary between
+    /// its rounds. Keep the payload in its original place between reads,
+    /// and leave the rest of the program's schedule alone.
+    pub(crate) fn mesh_waterfalls(&mut self) -> bool {
+        if !self.collapse_waterfalls(true) {
+            return false;
+        }
+        self.optimise_in(DEAD, false);
+        if self.simplify_cfg(None) {
+            self.optimise_in(DEAD, false);
+        }
+        true
+    }
+
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
@@ -792,7 +808,7 @@ impl Module {
     fn optimise_more(&mut self, passes: u32, wave32: bool) {
         let in_rounds = passes & (SELECT_TREES | WIDE | HEAP_HOIST | WAVE_UNIFORM | WATERFALL | SCAN | VALUES);
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 || in_rounds != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM) != 0 || in_rounds != 0 {
             for _ in 0..4 {
                 // (per round: a pass may have declared a function)
                 let effects = self.effects();
@@ -815,6 +831,12 @@ impl Module {
                     }
                     changed |= simplified;
                 } else if changed {
+                    dead_clean = false;
+                }
+                // Match the ordinary rounds when the caller also asked for
+                // loop invariants. A new preheader can make more values dead.
+                if passes & LICM != 0 && self.licm() {
+                    changed = true;
                     dead_clean = false;
                 }
                 if in_rounds != 0 && self.more_round(in_rounds, wave32) {
@@ -4631,6 +4653,21 @@ mod tests {
             assert!(!inc.iter().any(|&(_, from)| from == entry), "phi must not name stale entry");
         }
         m.write();
+
+        // A pass that runs after the rounds and one that joins them
+        // must both respect the caller's explicit loop setting.
+        for extra in [NARROW, WIDE, NARROW | GUARDS] {
+            for motion in [0, LICM] {
+                let (mut m, _, head, inv, _, _, _, div, _, read, lane) = build();
+                m.optimise(extra | motion);
+                let body = &m.blocks[head].body;
+                assert_eq!(body.contains(&inst_id(inv)), motion == 0);
+                for v in [div, read, lane] {
+                    assert!(body.contains(&inst_id(v)));
+                }
+                m.write();
+            }
+        }
 
         // Part 2: nested loop hoists doubly-invariant expression out of BOTH loops.
         let mut k = kit();

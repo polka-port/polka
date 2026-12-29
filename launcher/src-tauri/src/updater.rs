@@ -19,7 +19,8 @@ use crate::config::Config;
 
 mod history;
 mod install;
-pub use history::previous_releases;
+mod polka;
+pub use polka::previous_releases;
 
 /// Read the release stamp without executing the configured runtime.
 pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
@@ -317,20 +318,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 pub fn check() -> Result<UpdateInfo> {
-    // Polka's releases are taken by hand from its own page: nothing is looked up or downloaded here.
-    let version = env!("CARGO_PKG_VERSION").to_owned();
-    Ok(UpdateInfo {
-        current_version: version.clone(),
-        latest_version: version,
-        update_available: false,
-        release_name: String::new(),
-        release_url: "https://github.com/tomk134/polka/releases".into(),
-        notes: String::new(),
-        asset_url: None,
-        asset_size: None,
-        checksums_url: None,
-        source: "github.com".into(),
-    })
+    polka::latest()
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -808,7 +796,13 @@ impl UpdateTarget<'_> {
 }
 
 /// Resolve the selected tag again from GTA Hub before installing.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
+/// Polka: the release is fetched into a new folder beside this build's ([`polka::fetch`]); nothing here is replaced or restarted.
+pub fn install_and_restart(app: &AppHandle, _base: &Path, _core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
+    polka::fetch(app, version)
+}
+
+#[allow(dead_code)]
+fn install_in_place(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
     let info = match version {
         Some(tag) => history::rollback(tag)?,
         None => check()?,

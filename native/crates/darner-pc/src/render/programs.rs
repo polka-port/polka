@@ -277,7 +277,7 @@ impl Programs {
     }
 
     pub(crate) fn waiting(&self) -> u64 {
-        self.pipelines.stats().waiting
+        self.pipelines.counts()[1]
     }
 
     /// How draws wait, for the player ([`crate::panels::building`]).

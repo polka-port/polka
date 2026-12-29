@@ -4,6 +4,8 @@
 //   dxc -T ps_6_6 -E texel -Fo screen_texel.dxil screen.hlsl
 //   dxc -T ps_6_6 -E above -Fo screen_above.dxil screen.hlsl
 //   dxc -T ps_6_6 -E pane -Fo screen_pane.dxil screen.hlsl
+//   dxc -T ps_6_6 -DTABLE -E texel -Fo screen_texel_table.dxil screen.hlsl
+//   dxc -T ps_6_6 -DTABLE -E above -Fo screen_above_table.dxil screen.hlsl
 //
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
 // that (PQ, BT.2020), but not its interface: that is brought there, its white as bright as `white` says (nits).
@@ -120,11 +122,19 @@ bool is_black(float2 at) {
     return abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y;
 }
 
+#ifdef TABLE
+Texture2D<float4> picture_slot : register(t1);
+Texture2D<float4> interface_slot : register(t2);
+#else
+#define picture_slot ResourceDescriptorHeap[under]
+#define interface_slot ResourceDescriptorHeap[over]
+#endif
+
 float4 texel(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy - origin;
     if (any(at < 0.0) || any(at >= size))
         return float4(0.0, 0.0, 0.0, 1.0);
-    Texture2D<float4> picture = ResourceDescriptorHeap[under];
+    Texture2D<float4> picture = picture_slot;
     float4 c = float4(by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 && !(what & UNDER_IS_PLAIN)), 1.0);
     if (what & UNDER_IS_PLAIN)
         c = brought(c, white);
@@ -135,7 +145,7 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
         c.rgb += lift * dark * dark;
     }
     if (what & COVERED) {
-        Texture2D<float4> laid = ResourceDescriptorHeap[over];
+        Texture2D<float4> laid = interface_slot;
         if (is_black(at))
             c.rgb = 0.0;
         float4 i = interface_at(laid, at / size);
@@ -151,7 +161,7 @@ float4 above(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy - origin;
     if (!(what & COVERED) || any(at < 0.0) || any(at >= size))
         return 0.0;
-    Texture2D<float4> laid = ResourceDescriptorHeap[over];
+    Texture2D<float4> laid = interface_slot;
     float4 i = interface_at(laid, at / size);
     if (what & OVER_IS_PLAIN)
         i = brought(i, white);
@@ -162,15 +172,19 @@ float4 above(float4 pixel : SV_Position) : SV_Target {
 //
 // This runs for pixels beside the panel as well: they are drawn four at a time, and at its edge some of the four lie outside. Nobody sees what
 // comes of them, but they read too, and the card does not know how long the buffer is.
+//
+// Where it begins and how large it is stand in the sheet's first four numbers, since 2026-12-28, and not in the constants: with them there the card
+// drew the large panel as stripes in a quarter of the pictures, as if it were as large as the small one (358 by 195), which nobody had told it.
 cbuffer P : register(b0) {
-    uint2 begins, extent;
+    uint4 unused;
     float nits;
 };
 ByteAddressBuffer sheet : register(t0);
 
 float4 pane(float4 at : SV_Position) : SV_Target {
-    uint2 p = min(uint2(at.xy) - begins, extent - 1);
-    uint c = sheet.Load(4 * (p.y * extent.x + p.x));
+    uint4 lies = sheet.Load4(0);
+    uint2 p = min(uint2(at.xy) - lies.xy, lies.zw - 1);
+    uint c = sheet.Load(16 + 4 * (p.y * lies.z + p.x));
     float4 t = float4(c >> 16 & 255, c >> 8 & 255, c & 255, c >> 24) / 255.0;
     return nits > 0.0 ? brought(t, nits) : t;
 }

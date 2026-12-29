@@ -114,11 +114,14 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
 /// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
 #[cfg(windows)]
 pub(crate) fn is_managed_larp_env(upper_name: &str) -> bool {
+    // Remove a stale native alias too. Otherwise both spellings map to the
+    // same variable in polka-core and the environment order decides which wins.
+    let suffix = upper_name.strip_prefix("LARP_").or_else(|| upper_name.strip_prefix("DARNER_"));
     MANAGED_LARP_ENV_KEYS.contains(&upper_name)
-        || SETTINGS
-            .iter()
-            .filter_map(|def| def.env)
-            .any(|key| key.eq_ignore_ascii_case(upper_name))
+        || suffix.is_some_and(|suffix| MANAGED_LARP_ENV_KEYS.iter().any(|key| key.strip_prefix("LARP_") == Some(suffix)))
+        || SETTINGS.iter().filter_map(|def| def.env).any(|key| {
+            key == upper_name || suffix.is_some_and(|s| key.strip_prefix("DARNER_") == Some(s))
+        })
 }
 
 pub(super) const NATIVE_MODS_OVERRIDE: &str = "LARP_NO_MODS";
@@ -431,8 +434,7 @@ fn build_for_adapter(
         (size != crate::hardware::default_resolution(&launch.console, None)).then_some(size)
     };
     if let Some(output) = output {
-        let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
-        child.env(resolution.env.unwrap(), output);
+        child.env(settings::core_env("resolution").unwrap(), output);
     }
     // The INT8 proxy and Unlocker both hook NGX. Never load them together,
     // including when the user selected INT8 upscaling with Ada 3x/4x.
@@ -490,7 +492,7 @@ fn build_for_adapter(
     // Keep both hints for F10 toggles and frames where RR falls back to SR.
     // Auto leaves the runtime's driver-aware choice intact. "default" asks NGX.
     if launch.rr_preset != "auto" {
-        child.env("LARP_RR_PRESET", &launch.rr_preset);
+        child.env("LARP_RR_PRESET", if launch.rr_preset == DEFAULT { "0" } else { &launch.rr_preset });
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);

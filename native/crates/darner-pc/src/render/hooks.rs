@@ -95,8 +95,8 @@ pub(super) fn base() -> Option<usize> {
     STATE.get().map(|s| s.base)
 }
 
-pub(super) fn pipelines_waiting() -> u64 {
-    STATE.get().map_or(0, |s| s.r.programs.waiting())
+pub(super) fn pipeline_counts() -> [u64; 2] {
+    STATE.get().map_or([0; 2], |s| s.r.programs.pipelines.counts())
 }
 
 pub(super) fn pictures_given_up() -> u64 {

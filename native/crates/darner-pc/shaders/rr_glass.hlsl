@@ -2,6 +2,14 @@
 //
 //   dxc -T cs_6_0 -E main -Fo rr_glass.dxil rr_glass.hlsl
 //
+#ifdef FUSE_GLASS
+Texture2D<uint2> layer_in : register(t14);
+Texture2D<float2> distance_in : register(t15);
+Texture2D<uint> pane_owner : register(t16);
+RWTexture2D<float> reflector_out : register(u8);
+#define owner_in pane_owner
+bool write_glass(uint2 id, float4 diffuse) {
+#else
 // EnvBRDFApprox2 as in guides.hlsl.
 cbuffer Constants : register(b0) {
     uint width;
@@ -56,13 +64,18 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
+#endif
     uint2 layer = layer_in[id.xy];
     float glass_depth = asfloat(layer.y);
     float depth = depth_in[id.xy];
     reflector_out[id.xy] = depth;
     // (Nearer is more. The glass is before the surface, or is it.)
     if ((layer.x & 0xffffff) == 0 || !(glass_depth > 0.0) || glass_depth < depth * 0.999) {
+#ifdef FUSE_GLASS
+        return false;
+#else
         return;
+#endif
     }
     uint p = layer.x & 0xffffff;
     float2 e = float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff)) / 2047.5 - 1.0;
@@ -147,6 +160,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     // (NVIDIA's guide for Ray Reconstruction, 3.4.1).
     float fresnel = saturate(max(spec.r, max(spec.g, spec.b)));
     float keep = saturate(1.0 - saturate(fresnel * 2.5 + 0.35 * (1.0 - roughness)));
+#ifdef FUSE_GLASS
+    // The separate pass would have read this through an RGBA16_FLOAT UAV.
+    float4 a = f16tof32(f32tof16(diffuse));
+#else
     float4 a = albedo_out[id.xy];
+#endif
     albedo_out[id.xy] = float4(a.rgb * keep, a.a);
+#ifdef FUSE_GLASS
+    return true;
+#undef owner_in
+#endif
 }

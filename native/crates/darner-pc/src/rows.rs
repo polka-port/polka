@@ -164,6 +164,14 @@ pub(crate) fn begins(base: usize, bytes: usize) {
         let (Some(var), Does::Now(values)) = (row.var, row.does) else { continue };
         let asked = std::env::var(var).ok();
         if let Some(asked) = asked.as_deref().filter(|text| !set(row.key, text)) {
+            if row.key == "card_budget" {
+                if let Some(mib) = limit::from_launcher(asked) {
+                    limit::set_most(Some(mib));
+                    continue;
+                }
+                tracing::warn!("{var}={asked}: expected a size in MiB, at least 512, that fits in bytes");
+                continue;
+            }
             tracing::warn!("{var}={asked}: it has to be one of {}", values.join(", "));
         } else if asked.is_some() {
             continue;

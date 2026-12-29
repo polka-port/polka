@@ -142,7 +142,7 @@ fn pack(places: &Places, game: &Path) -> Result<(), String> {
 }
 
 /// Changes whenever the programs in the pack do: a pack made for another value is made anew.
-const PACK: &str = "1.1.8";
+const PACK: &str = "1.2.0";
 
 /// The game's Windows program, from the player's own copy (nothing happens if it is up to date).
 fn program(places: &Places, game: &Path) -> Result<PathBuf, String> {
@@ -206,6 +206,20 @@ fn console(start: &mut Command, rest: &[OsString]) {
     }
 }
 
+/// The launcher passes both budgets in MiB before --. Leave an existing
+/// environment value alone unless this launcher explicitly supplies a size.
+fn memory_budgets(start: &mut Command, rest: &[OsString]) -> Result<(), String> {
+    for (flag, key) in [("--card-budget", "DARNER_CARD_BUDGET_MB"), ("--stream-budget", "DARNER_STREAM_BUDGET_MB")] {
+        let mut args = rest.iter().take_while(|a| *a != "--");
+        if args.any(|a| a == flag) {
+            let mib = args.next().and_then(|v| v.to_str()?.parse::<u64>().ok()).filter(|n| (512..=u64::MAX >> 20).contains(n))
+                .ok_or_else(|| format!("{flag} needs a size in MiB, at least 512, that fits in bytes"))?;
+            start.env(key, mib.to_string());
+        }
+    }
+    Ok(())
+}
+
 fn waited(mut start: Command, what: &str) -> Result<ExitCode, String> {
     start.status().map(code).map_err(|e| format!("{what}: it could not be started: {e}"))
 }
@@ -216,7 +230,7 @@ fn run() -> Result<ExitCode, String> {
     let command = args.next().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
     let rest: Vec<OsString> = args.collect();
     match command.as_str() {
-        "nvprofile" => Ok(ExitCode::SUCCESS),
+        "nvprofile" => Err("This core does not support the NVIDIA shader profile. No driver settings changed.".into()),
         "run" => {
             let title = rest.first().map(PathBuf::from).ok_or("run: which program of the game?")?;
             let folder = title.parent().ok_or("run: the game's program has no folder")?.to_path_buf();
@@ -228,6 +242,7 @@ fn run() -> Result<ExitCode, String> {
             let program = program(&places, &folder)?;
             let mut start = game(&places, &program, &folder)?;
             console(&mut start, &rest);
+            memory_budgets(&mut start, &rest)?;
             let after = rest.iter().position(|a| a == "--").map_or(&[][..], |at| &rest[at + 1..]);
             if after.iter().any(|a| a.eq_ignore_ascii_case("-skipToIIS")) {
                 start.env("DARNER_SKIP_INTRO", "on");
@@ -248,6 +263,7 @@ fn run() -> Result<ExitCode, String> {
             println!("Polka: compiling the pipelines.");
             let mut start = game(&places, &program, &folder)?;
             console(&mut start, &rest);
+            memory_budgets(&mut start, &rest)?;
             start.env("DARNER_PC_RENDER_COMPILE", threads().to_string());
             let (status, last) = watched(start, "compiling the pipelines")?;
             if status.success() {
@@ -268,5 +284,51 @@ fn main() -> ExitCode {
             eprintln!("Polka: {why}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn budget(args: &str) -> Result<Option<String>, String> {
+        let mut child = Command::new("darner.exe");
+        memory_budgets(&mut child, &args.split_whitespace().map(OsString::from).collect::<Vec<_>>())?;
+        Ok(child.get_envs().find(|(k, _)| *k == "DARNER_CARD_BUDGET_MB").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn the_launcher_passes_the_card_limit_to_the_game() {
+        assert_eq!(budget("title --console series-x --stream-budget 4096 --card-budget 6144 -- -skipToIIS"), Ok(Some("6144".into())));
+        assert_eq!(budget("title --card-budget 6900"), Ok(Some("6900".into())));
+        assert_eq!(budget("title --stream-budget 6144 -- --card-budget 4096"), Ok(None));
+        let mut child = Command::new("darner.exe");
+        child.env("DARNER_CARD_BUDGET_MB", "8192");
+        memory_budgets(&mut child, &[]).unwrap();
+        assert!(child.get_envs().any(|(k, v)| k == "DARNER_CARD_BUDGET_MB" && v.is_some_and(|b| b == "8192")));
+    }
+
+    #[test]
+    fn both_budgets_reach_their_own_fields_and_leave_the_game_arguments_alone() {
+        let mut child = Command::new("darner.exe");
+        child.env("DARNER_STREAM_BUDGET_MB", "4096");
+        let args = |args: &str| args.split_whitespace().map(OsString::from).collect::<Vec<_>>();
+        memory_budgets(&mut child, &args("--card-budget 6300 -- --stream-budget 8999")).unwrap();
+        assert!(child.get_envs().any(|(k, v)| k == "DARNER_STREAM_BUDGET_MB" && v.is_some_and(|v| v == "4096")));
+        memory_budgets(&mut child, &args("--stream-budget 7021 --card-budget 6144")).unwrap();
+        for (key, amount) in [("DARNER_STREAM_BUDGET_MB", "7021"), ("DARNER_CARD_BUDGET_MB", "6144")] {
+            assert!(child.get_envs().any(|(k, v)| k == key && v.is_some_and(|v| v == amount)), "{key}");
+        }
+        for args in ["--stream-budget", "--stream-budget -- 2048", "--stream-budget 0", "--stream-budget 17592186044416"] {
+            assert!(budget(args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn invalid_card_limits_do_not_wrap_or_disappear() {
+        for s in ["--card-budget", "--card-budget -- 6144", "--card-budget 511", "--card-budget -1", "--card-budget 17592186044416"] {
+            assert!(budget(s).is_err(), "{s}");
+        }
+        assert_eq!(budget("--card-budget 512"), Ok(Some("512".into())));
     }
 }

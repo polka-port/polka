@@ -3,7 +3,9 @@
 //!
 //! Without that switch one frame of the world every few seconds has the clock ([`frame_ends`]), and a line in the log tells of several of those together:
 //! what a frame went to on the player's card in the player's game. In all other frames nothing of it is done. `POLKA_CARD_TIMES=<seconds>` says how often,
-//! 0 never.
+//! 0 never. POLKA_CARD_PROGRAMS=1 also names the draw programs in each periodic sample, for diagnosis.
+//!
+//! With POLKA_CARD_PROGRAMS=1, POLKA_CARD_DRAWS=a,b,... counts the draws and dispatches of the named programs on direct lists.
 //!
 //! Beside the log, in `<log>.frames.csv`, is what the card did in one frame of [`TOGETHER`] in the order it did it ([`write_down`]): what runs beside
 //! what, and what waits for what, is not to be seen in sums.
@@ -28,6 +30,8 @@ use super::given::Given;
 use super::recorder::Open;
 use super::switched;
 use crate::d3d::err;
+
+mod selected;
 
 /// Timestamps of a list at most: what comes behind the last but one counts for the kind before. (With 64, long lists of dispatches gave their second half
 /// to one program, and the structures for rays had no line.)
@@ -65,6 +69,7 @@ pub(crate) const BETWEEN: u64 = 8;
 pub(crate) const FOR_THE_WINDOW: u64 = 9;
 pub(crate) const RR_GUIDES: u64 = 11;
 pub(crate) const RR_AFTER: u64 = 12;
+pub(crate) const RR_SETUP: u64 = 13;
 
 thread_local! {
     /// The list of ours that is recorded on this thread, and its marks: parts of its work may be told apart ([`part`]).
@@ -102,7 +107,8 @@ pub(crate) struct Clock {
     answers: ID3D12Resource,
     /// The answers, for the processor.
     seen: usize,
-    /// What the card counts of a list's draws (one count a list), the answers, and the lists that have one on its way.
+    /// Counts for the selected draws, or one count per list when none were requested.
+    selected: Option<selected::Selected>,
     counts: ID3D12QueryHeap,
     counted: ID3D12Resource,
     counted_seen: usize,
@@ -170,11 +176,17 @@ impl Drawn {
 /// The draws of a list by the kinds of their work, and what else it gives the card to do.
 #[derive(Default)]
 pub(crate) struct Passes {
+    row: selected::Row,
     kinds: HashMap<u64, Drawn>,
     pub(super) given: Given,
 }
 
 impl Passes {
+    #[inline]
+    pub(super) fn sent(&mut self, groups: [u32; 3], indirect: bool, substituted: bool) {
+        self.row.sent(groups, indirect, substituted);
+    }
+
     pub(crate) fn add(&mut self, kind: u64, draw: Draw) {
         let d = self.kinds.entry(kind).or_default();
         d.draws += 1;
@@ -250,6 +262,7 @@ impl Sums {
 
 /// Work of one kind in one list, by the card's clock.
 struct Stretch {
+    stats: Option<Box<selected::Stats>>,
     from: u64,
     to: u64,
     queue: usize,
@@ -272,6 +285,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Clock {
     pub(crate) fn new(device: &ID3D12Device, some: bool) -> Result<Clock, String> {
         let lists = if some { FEW_LISTS } else { LISTS };
+        let selected = if some && sample_programs() { selected::Selected::read()? } else { None };
+        let count_rows = if selected.is_some() { lists * selected::SLOTS } else { lists };
         let count = (MARKS * lists) as u32;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
         let heap_of_answers = heap;
@@ -291,24 +306,34 @@ impl Clock {
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
             let mut counts: Option<ID3D12QueryHeap> = None;
-            let of = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: lists as u32, NodeMask: 0 };
+            let of = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: count_rows as u32, NodeMask: 0 };
             device.CreateQueryHeap(&of, &mut counts).map_err(err("counts of draws"))?;
             let mut counted: Option<ID3D12Resource> = None;
-            let desc = super::space::buffer_desc(lists as u64 * COUNTS as u64 * 8, D3D12_RESOURCE_FLAG_NONE);
+            let desc = super::space::buffer_desc(count_rows as u64 * COUNTS as u64 * 8, D3D12_RESOURCE_FLAG_NONE);
             device
                 .CreateCommittedResource(&heap_of_answers, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut counted)
                 .map_err(err("room for counts of draws"))?;
             let (counts, counted) = (counts.ok_or("no counts")?, counted.ok_or("no room for counts")?);
             let mut counted_seen = std::ptr::null_mut();
             counted.Map(0, None, Some(&mut counted_seen)).map_err(err("counts for the processor"))?;
-            Ok(Clock { counts, counted, counted_seen: counted_seen as usize, counting: Mutex::default(), heap, answers, seen: seen as usize, rate, lists, some, sums: Mutex::default(), names: Mutex::default(), screen: Mutex::default(), unmarked: (0..lists).map(|_| Default::default()).collect() })
+            Ok(Clock { selected, counts, counted, counted_seen: counted_seen as usize, counting: Mutex::default(), heap, answers, seen: seen as usize, rate, lists, some, sums: Mutex::default(), names: Mutex::default(), screen: Mutex::default(), unmarked: (0..lists).map(|_| Default::default()).collect() })
         }
     }
 
     /// What is recorded from here on is work of this kind; `name` says what that is, the first time.
     pub(crate) fn mark(&self, open: &mut Open, kind: u64, name: impl FnOnce() -> String) {
         if open.number < self.lists - 1 {
+            if let Some(selected) = &self.selected
+                && open.marks.last() != Some(&kind)
+            {
+                selected.finish(self, open);
+            }
             self.marks(&open.list, open.number, &mut open.marks, kind, name);
+            if let Some(selected) = &self.selected
+                && open.marks.last() == Some(&kind) && kind >> 63 == 0
+            {
+                selected.dispatch(self, open);
+            }
         }
     }
 
@@ -332,9 +357,13 @@ impl Clock {
         lock(&self.names).entry(kind).or_insert_with(name);
     }
 
-    /// The list draws: from here to its end the card counts what the draws make (once a list).
+    /// Count up to the next mark for selected programs, otherwise to the end of the list.
     pub(crate) fn counts(&self, open: &mut Open) {
         if open.counted || open.number >= self.lists || open.marks.is_empty() {
+            return;
+        }
+        if let Some(selected) = &self.selected {
+            selected.begin(self, open);
             return;
         }
         open.counted = true;
@@ -343,7 +372,9 @@ impl Clock {
     }
 
     pub(crate) fn close(&self, open: &mut Open) {
-        if open.counted {
+        if let Some(selected) = &self.selected {
+            selected.close(self, open);
+        } else if open.counted {
             // SAFETY: as above; the answers have a place for each list.
             unsafe {
                 open.list.EndQuery(&self.counts, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, open.number as u32);
@@ -352,7 +383,7 @@ impl Clock {
             lock(&self.counting).insert(open.number);
         }
         self.closes(&open.list, open.number, &open.marks);
-        let Passes { kinds, given } = std::mem::take(&mut open.drawn);
+        let Passes { kinds, given, .. } = std::mem::take(&mut open.drawn);
         let mut s = lock(&self.sums);
         for (kind, drawn) in kinds {
             s.drawn.entry(kind).or_default().join(drawn);
@@ -411,8 +442,16 @@ impl Clock {
             b.ticks += at[last + 1].saturating_sub(at[last]);
         }
         let (from, to) = (at[0], at[marks.len()]);
-        if self.some && s.frames == 0 {
-            s.order.extend(marks.iter().enumerate().map(|(i, &kind)| Stretch { from: at[i], to: at[i + 1], queue, list: number, kind }));
+        if self.some && (s.frames == 0 || sample_programs()) {
+            let mut counts = self.selected.as_ref().map(|selected| selected.take(self, number, marks));
+            s.order.extend(marks.iter().enumerate().map(|(i, &kind)| Stretch {
+                from: at[i],
+                to: at[i + 1],
+                queue,
+                list: number,
+                kind,
+                stats: counts.as_mut().and_then(|c| c.remove(&i)),
+            }));
         }
         if self.some {
             s.spans[queue].push((from, to));
@@ -461,17 +500,32 @@ impl Clock {
         static FRAMES: AtomicU64 = AtomicU64::new(0);
         let Some(log) = std::env::var_os("DARNER_LOG_FILE") else { return };
         let frame = FRAMES.fetch_add(1, Relaxed);
-        if frame >= WRITTEN {
+        let detailed = sample_programs();
+        if frame >= if detailed { 6 * WRITTEN } else { WRITTEN } {
             return;
+        }
+        if detailed {
+            tracing::info!("PC renderer: program sample {frame} with {} stretches", order.len());
         }
         order.sort_unstable_by_key(|s| (s.from, s.to));
         let first = order[0].from;
         let ms = |ticks: u64| ticks.saturating_sub(first) as f64 / self.rate;
         let names = lock(&self.names);
-        let mut text = if frame == 0 { "frame,queue,list,from_ms,to_ms,work\n".to_owned() } else { String::new() };
+        let extra = if self.selected.is_some() { ",ia_primitives,clip_in,clip_out,pixels,ms_invocations,mesh_primitives,cs_invocations,direct,indirect,substituted,groups,first_x,first_y,first_z" } else { "" };
+        let mut text = if frame == 0 { format!("frame,queue,list,from_ms,to_ms,work{extra}\n") } else { String::new() };
         for s in &order {
             let name = names.get(&s.kind).map_or("?", |n| n.as_str()).replace('"', "'");
-            text.push_str(&format!("{frame},{},{},{:.4},{:.4},\"{name}\"\n", ["graphics", "compute"][s.queue], s.list, ms(s.from), ms(s.to)));
+            text.push_str(&format!("{frame},{},{},{:.4},{:.4},\"{name}\"", ["graphics", "compute"][s.queue], s.list, ms(s.from), ms(s.to)));
+            if let Some(stats) = s.stats.as_deref() {
+                let c = &stats.card;
+                text.push_str(&format!(",{},{},{},{},{},{},{}", c[1], c[5], c[6], c[7], c[12], c[13], c[10]));
+                let cpu = &stats.cpu;
+                let [x, y, z] = cpu.first;
+                text.push_str(&format!(",{},{},{},{},{x},{y},{z}", cpu.direct, cpu.indirect, cpu.substituted, cpu.groups));
+            } else if self.selected.is_some() {
+                text.push_str(",,,,,,,,,,,,,,");
+            }
+            text.push('\n');
         }
         let file = std::path::PathBuf::from(log).with_extension("frames.csv");
         let write = move || {
@@ -501,24 +555,28 @@ impl Clock {
         let [[graphics, all], [compute, _]] = s.worked;
         super::reflex::card_worked(ms(graphics), ms(all));
         let frames = s.frames.max(1) as f64;
-        let per = |n: usize| s.counts[n] as f64 / frames;
-        tracing::info!(
-            "PC renderer: a frame's draws by the card's count: {:.0} triangles from mesh programs ({:.0} groups run) and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run ({:.2} for each triangle that came out)",
-            per(13), per(12), per(1), per(5), per(6), per(7), per(7) / per(6).max(1.0)
-        );
-        let mut passes: Vec<(&u64, &[u64; COUNTS])> = s.passes.iter().collect();
-        passes.sort_by_key(|(_, c)| std::cmp::Reverse(c[7]));
-        for (kind, c) in passes.into_iter().take(24) {
-            let per = |n: usize| c[n] as f64 / frames;
+        if self.selected.is_some() {
+            tracing::info!("PC renderer: counts for selected draws are in the frame log");
+        } else {
+            let per = |n: usize| s.counts[n] as f64 / frames;
             tracing::info!(
-                "PC renderer: of those, lists that begin with {}: {:.0} triangles from mesh programs and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run",
-                names.get(kind).map_or("draws without a name", |n| n.as_str()),
-                per(13),
-                per(1),
-                per(5),
-                per(6),
-                per(7)
+                "PC renderer: a frame's draws by the card's count: {:.0} triangles from mesh programs ({:.0} mesh shader invocations) and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run ({:.2} for each triangle that came out)",
+                per(13), per(12), per(1), per(5), per(6), per(7), per(7) / per(6).max(1.0)
             );
+            let mut passes: Vec<(&u64, &[u64; COUNTS])> = s.passes.iter().collect();
+            passes.sort_by_key(|(_, c)| std::cmp::Reverse(c[7]));
+            for (kind, c) in passes.into_iter().take(24) {
+                let per = |n: usize| c[n] as f64 / frames;
+                tracing::info!(
+                    "PC renderer: of those, lists that begin with {}: {:.0} triangles from mesh programs and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run",
+                    names.get(kind).map_or("draws without a name", |n| n.as_str()),
+                    per(13),
+                    per(1),
+                    per(5),
+                    per(6),
+                    per(7)
+                );
+            }
         }
         let mut every = Drawn::default();
         s.drawn.values().for_each(|d| every.join(Drawn { pixels: d.pixels.clone(), ..*d }));
@@ -560,7 +618,7 @@ impl Clock {
         let mut text = format!("the card's time per frame over {} frames ({} lists had no clock):", s.frames, s.without);
         let per = |n: usize| s.counts[n] as f64 / frames;
         tracing::info!(
-            "PC renderer: a frame's draws by the card's count: {:.0} triangles from mesh programs ({:.0} groups run) and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run ({:.2} for each triangle that came out)",
+            "PC renderer: a frame's draws by the card's count: {:.0} triangles from mesh programs ({:.0} mesh shader invocations) and {:.0} from vertex programs; {:.0} reached the rasteriser, {:.0} came out of it; {:.0} pixel programs run ({:.2} for each triangle that came out)",
             per(13), per(12), per(1), per(5), per(6), per(7), per(7) / per(6).max(1.0)
         );
         let mut passes: Vec<(&u64, &[u64; COUNTS])> = s.passes.iter().collect();
@@ -625,6 +683,16 @@ static SCREEN: AtomicBool = AtomicBool::new(false);
 pub(crate) fn wanted() -> u32 {
     static WANTED: OnceLock<u32> = OnceLock::new();
     *WANTED.get_or_init(|| std::env::var("DARNER_PC_RENDER_TIMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Keep the normal gaps between samples. Timestamping every draw in every frame changes the workload.
+fn sample_programs() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| wanted() == 0 && std::env::var("POLKA_CARD_PROGRAMS").is_ok_and(|v| v.trim() == "1"))
+}
+
+pub(crate) fn by_program() -> bool {
+    wanted() > 1 || sample_programs()
 }
 
 /// Kinds a report names of a queue.
@@ -801,7 +869,7 @@ mod tests {
         let list_of = |kinds: &[u64]| {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default() };
+                let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default(), counted: false, tail: false };
                 for &kind in kinds {
                     clock.mark(&mut open, kind, || format!("work {kind}"));
                 }

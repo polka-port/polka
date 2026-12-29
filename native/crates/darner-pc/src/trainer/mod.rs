@@ -1341,6 +1341,56 @@ fn ent(n: N, e: [u64; 2], rest: &[u64]) -> Option<[u64; 4]> {
     call(n, &args)
 }
 
+/// For pictures of a place (the launcher's backdrop): `POLKA_TELEPORT=x,y,z` puts the player there once, at the first update; `POLKA_SAY_PLACE=1`
+/// writes where the player stands to the log every two seconds.
+fn polka_place(c: &Ctx) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static WENT: AtomicBool = AtomicBool::new(false);
+    static SAID: Mutex<Option<Instant>> = Mutex::new(None);
+    if !WENT.swap(true, Relaxed) {
+        if let Ok(text) = std::env::var("POLKA_TELEPORT") {
+            let parts: Vec<f32> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+            match parts[..] {
+                [x, y, z] => {
+                    put(c.carried(), [x, y, z]);
+                    tracing::info!("trainer: POLKA_TELEPORT: the player is put at {x:.3}, {y:.3}, {z:.3}");
+                }
+                _ => tracing::warn!("trainer: POLKA_TELEPORT is not three numbers with commas between them: {text}"),
+            }
+        }
+    }
+    if std::env::var_os("POLKA_SAY_PLACE").is_some() {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
+            *said = Some(Instant::now());
+            // A place asked for while the game runs: three numbers in the file named by POLKA_TELEPORT_FILE; the file is taken away once used.
+            if let Some(file) = std::env::var_os("POLKA_TELEPORT_FILE") {
+                if let Ok(text) = std::fs::read_to_string(&file) {
+                    let parts: Vec<f32> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+                    if let [x, y, z] = parts[..] {
+                        put(c.carried(), [x, y, z]);
+                        tracing::info!("trainer: POLKA_TELEPORT_FILE: the player is put at {x:.3}, {y:.3}, {z:.3}");
+                    } else {
+                        tracing::warn!("trainer: POLKA_TELEPORT_FILE does not hold three numbers with commas between them: {text}");
+                    }
+                    if let Err(e) = std::fs::remove_file(&file) {
+                        tracing::warn!("trainer: POLKA_TELEPORT_FILE could not be taken away: {e}");
+                    }
+                }
+            }
+            if let Some(at) = more::coords(c.ped) {
+                tracing::info!("trainer: POLKA_SAY_PLACE: the player stands at {:.3}, {:.3}, {:.3}", at[0], at[1], at[2]);
+            }
+        }
+    }
+}
+
+/// Whether [`polka_place`] has anything to do. (Asked once.)
+fn polka_place_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var_os("POLKA_TELEPORT").is_some() || std::env::var_os("POLKA_SAY_PLACE").is_some())
+}
+
 /// What a script update sees.
 struct Ctx {
     ped: [u64; 2],
@@ -1440,7 +1490,7 @@ pub(crate) fn tick() {
     hold_sea();
     let t = guard.get_or_insert_with(Thread::default);
     (|mut t: &mut Thread| {
-        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX {
+        if !polka_place_wanted() && on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX {
             return;
         }
         let Some(p) = call(N::PlayerPedId, &[]) else { return };
@@ -1451,6 +1501,7 @@ pub(crate) fn tick() {
         let player = call(N::GetPlayerIndex, &[]).map_or(0, |r| r[0]);
         let veh = call(N::GetVehiclePedIsUsing, &[ped[0], ped[1], 0]).map(|r| [r[0], r[1]]).filter(|v| *v != [0, 0]);
         let c = Ctx { ped, player, veh };
+        polka_place(&c);
         let now = Instant::now();
         let slow = t.sticky_at.is_none_or(|at| now.duration_since(at) >= STICKY);
         if slow {

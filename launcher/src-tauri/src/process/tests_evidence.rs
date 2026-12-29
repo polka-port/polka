@@ -1119,13 +1119,14 @@ fn other_crashes_keep_their_own_explanation() {
     assert_eq!(ago(&LOW_BREAK.replace("19f4f58", "1a00000")), "breakpoint");
 }
 
-/// The launcher reads the runtime's own line: both must stay the same.
+/// Only diagnose this specific failure for the old loader. A failed
+/// allocation by Windows in the native renderer has a different cause.
 #[test]
-fn the_refusal_is_read_as_the_runtime_writes_it() {
-    let source = include_str!("../../../../crates/larp-hle/src/modules/xmem.rs");
-    let from = source.find("                size,\n                kind = format_args!(\"{kind:#x}\"),\n                flags = format_args!(\"{flags:#x}\"),\n                constrained,\n                error,\n                \"XMemVirtualAlloc: failed\"");
-    assert!(from.is_some());
-    assert!(source.contains("const ADDRESS_32BIT: u64 = 4;"));
+fn the_legacy_refusal_is_distinct_from_native_allocation_errors() {
+    let legacy = LOW_REFUSED.split_once("  ").unwrap().1.to_ascii_lowercase();
+    assert!(low_memory_refused(&legacy));
+    assert!(!low_memory_refused(&legacy.replace("constrained=true", "constrained=false")));
+    assert!(!low_memory_refused("error darner_pc::system::memory: memory: windows gave no range of 0x200000 bytes: error 8"));
 }
 
 // #4897, as emitted by the loader (the launcher adds "[stderr]" later).

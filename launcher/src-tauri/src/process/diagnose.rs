@@ -237,6 +237,15 @@ pub(super) fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
     }
 }
 
+// The native host can name the title image darner.exe. Do not generalize other
+// build-specific fault classifications or match an arbitrary executable by address.
+pub(super) fn watchdog_site(site: Option<(&str, u64)>) -> bool {
+    site.is_some_and(|(name, offset)| {
+        (name == "darner.exe" || (name.starts_with("larp-image-") && name.ends_with(".dll")))
+            && matches!(offset, 0x2215c35 | 0x23cf683)
+    })
+}
+
 /// A child that ends with 0xC0000409 (a fail-fast), or with 0x80000003 from
 /// the title's crash reporter ([`crash_reporter_breakpoint`]), after
 /// reporting an unhandled exception of another kind: that exception is the
@@ -435,8 +444,8 @@ pub(super) fn diagnose_run(
             }.into()
         }
         0xC000_0005 => {
-            if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
-                "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
+            if watchdog_site(site) {
+                "30-Second Hang Watchdog (0xC0000005). A frame or shader compilation may have stalled. Check launcher.log and crashes.log before retrying.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
             } else if module == "amd_fidelityfx_framegeneration_dx12.dll" {
@@ -477,8 +486,8 @@ pub(super) fn diagnose_run(
                 "Game assertion at +0x2219650 (0x80000003). If you use Native/DLAA on Series S, try Quality or Performance. Otherwise check crashes.log for details.".into()
             } else if matches!(game_offset, Some(0x1ce6e13 | 0x29defb1 | 0x1330a44 | 0x1330a4a)) {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
-            } else if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
-                "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
+            } else if watchdog_site(site) {
+                "30-Second Hang Watchdog (0x80000003). A frame or shader compilation may have stalled. Check launcher.log and crashes.log before retrying.".into()
             } else {
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }

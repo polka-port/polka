@@ -279,7 +279,10 @@ impl Drop for Context {
     fn drop(&mut self) {
         if let Some(fsr) = FSR.get() {
             // SAFETY: made by the library, and nobody uses it any more.
-            unsafe { (fsr.destroy)(&mut self.0, std::ptr::null()) };
+            let said = unsafe { (fsr.destroy)(&mut self.0, std::ptr::null()) };
+            if said != 0 {
+                tracing::warn!("FSR: destroying a retired context returned {said}");
+            }
         }
     }
 }

@@ -104,6 +104,23 @@ impl Ready {
         Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of }
     }
 
+    /// The same file can supply different code when the optional pairs are selected.
+    /// Keep the old stamp for ordinary programs so existing players do not pay for another scan.
+    fn with_pairs(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.of = compiled::name(self.of, b"paired mesh and pixel programs 1");
+        }
+        self
+    }
+
+    /// The four-row gathers can change while the file of programs stays the same.
+    fn with_gather_rows(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.of = Pack::gather_programs().fold(self.of, compiled::name);
+        }
+        self
+    }
+
     /// How long the list of what is kept is now.
     fn kept(&self) -> u64 {
         std::fs::metadata(self.folder.join(compiled::LIST)).map_or(0, |m| m.len())
@@ -308,7 +325,9 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     }
     let Ok(program) = std::env::current_exe() else { return };
     // (A kind of pipelines that was seen to fade for the first time adds the same form of all others of that kind.)
-    let ready = Ready::new(&folder, &program, &[&head[..], &fading(&folder)].concat(), &depends(places));
+    let ready = Ready::new(&folder, &program, &[&head[..], &fading(&folder)].concat(), &depends(places))
+        .with_pairs(super::pipelines::packed_pairs(device))
+        .with_gather_rows(Pack::rows_requested() && Pack::swap_folder().is_none());
     if ready.is() {
         return;
     }
@@ -777,10 +796,26 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Does something for every number below `n`, on so many threads. Meanwhile `look` gets how many are done and says whether to go on; if not, what
 /// is begun is brought to its end. Whether all were done.
 fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(dyn Fn(usize) + Sync)) -> bool {
+    each_limited(n, threads, look, does, &|| super::limit::ordinary_left())
+}
+
+fn each_limited(
+    n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(dyn Fn(usize) + Sync),
+    left: &dyn Fn() -> Option<u64>,
+) -> bool {
     let (next, done, goes_on) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(true));
+    let width = || super::limit::compile_width(threads, left());
+    let allowed = AtomicUsize::new(width());
     std::thread::scope(|s| {
-        let work = || {
+        let work = |worker: usize| {
             while goes_on.load(Relaxed) {
+                if worker >= allowed.load(Relaxed) {
+                    if next.load(Relaxed) >= n {
+                        break;
+                    }
+                    std::thread::sleep(LOOK);
+                    continue;
+                }
                 let i = next.fetch_add(1, Relaxed);
                 if i >= n {
                     break;
@@ -789,8 +824,9 @@ fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(d
                 done.fetch_add(1, Relaxed);
             }
         };
-        let all: Vec<_> = (0..threads.max(1)).map(|_| s.spawn(work)).collect();
+        let all: Vec<_> = (0..threads.max(1)).map(|i| s.spawn(move || work(i))).collect();
         while all.iter().any(|t| !t.is_finished()) {
+            allowed.store(width(), Relaxed);
             if !look(done.load(Relaxed)) {
                 goes_on.store(false, Relaxed);
             }

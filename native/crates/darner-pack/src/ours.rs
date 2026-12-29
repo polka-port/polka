@@ -69,7 +69,29 @@ pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
 
 /// Whether one of ours stands for program `hash` in this card's pack.
 pub(crate) fn has(hash: u64) -> bool {
-    OURS.iter().any(|o| o.hash == hash && (emit::lean() || !o.alone)) && !(emit::lean() && TRANSLATED.contains(&hash))
+    has_for(hash, emit::lean(), second_fog_lists())
+}
+
+pub(crate) fn second_fog_lists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("POLKA_FOG_LISTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+pub(crate) fn pad_light() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("POLKA_LIGHT_PITCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+const TEMPORAL: u64 = 0x34fb_51b8_a031_2e82;
+const PADDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/34fb51b8a0312e82.compute.padded.dxil"));
+
+fn has_for(hash: u64, lean: bool, second: bool) -> bool {
+    // Classes 18 and 19 use the cloud shaders for classes 2 and 3, with
+    // a different list index. Keep the translated programs by default.
+    if matches!(hash, 0x776d_835d_a5ff_a646 | 0x87df_9971_1607_dd60) && !second {
+        return false;
+    }
+    OURS.iter().any(|o| o.hash == hash && (lean || !o.alone)) && !(lean && TRANSLATED.contains(&hash))
 }
 
 /// The lines of a file without what is said in them.
@@ -164,6 +186,7 @@ impl Ours {
     /// code was written for shows something else.
     pub(crate) fn put_into_registers(&self, mut host: HostShader) -> Result<HostShader, String> {
         let (code, registers) = self.tabled.zip(self.registers).ok_or("ours has no form with registers")?;
+        let code = if self.hash == TEMPORAL && pad_light() { PADDED } else { code };
         for line in lines(registers) {
             let n = |at: usize| line.get(at).ok_or_else(|| format!("a register's line: {line:?}")).and_then(|w| number::<u32>(w));
             let b = |at: usize| n(at).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()));
@@ -293,6 +316,44 @@ impl Ours {
         }
         host.user_data.sort_by_key(|u| u.index);
         Ok(host)
+    }
+}
+
+#[test]
+fn padded_history_uses_the_same_registers() {
+    let ours = OURS.iter().find(|o| o.hash == TEMPORAL && o.stage == "compute").expect("temporal light");
+    let original = ours.tabled.expect("registers");
+    assert_ne!(original, PADDED);
+    assert_eq!(declares(original).expect("temporal light"), declares(PADDED).expect("padded temporal light"));
+    // Every tap over the current tile. The outer halo adds a constant
+    // to every lane. The previous light can have non-uniform motion.
+    for c in 0..3 {
+        for tap_y in 0..7 {
+            for tap_x in 0..7 {
+                let mut banks = 0u32;
+                for i in 0..32 {
+                    let word = 3 * ((tap_y + i / 8) * 24 + tap_x + i % 8) + c;
+                    assert!(word < 3 * 24 * 10);
+                    banks |= 1u32 << (word % 32);
+                }
+                assert_eq!(banks, u32::MAX);
+            }
+        }
+    }
+}
+
+#[test]
+fn second_fog_lists_match_the_first_registers() {
+    for (low, high) in [(0x8bbc_bda6_008e_aa37, 0x776d_835d_a5ff_a646), (0x915e_d81e_a580_a276, 0x87df_9971_1607_dd60)] {
+        let program = |id| OURS.iter().find(|o| o.hash == id && o.stage == "compute").unwrap();
+        let (a, b) = (program(low), program(high));
+        assert!(has_for(low, true, false) && has_for(low, true, true));
+        assert!(has_for(high, true, true));
+        assert!(!has_for(high, true, false) && !has_for(high, false, true));
+        assert!(a.alone && b.alone && b.registers.is_some());
+        assert_eq!(a.registers, b.registers);
+        assert_eq!(declares(a.code).unwrap(), declares(b.code).unwrap());
+        assert_ne!(a.code, b.code);
     }
 }
 

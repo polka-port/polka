@@ -168,18 +168,44 @@ int3 FirstTexel(Square square)
     return int3(int2(floor(mad((float2(square.from) + 0.5) * rcp(floor(square.per * square.size)), texels, -0.5))), kept);
 }
 
-bool Uncovered(Piece piece, float4 sight[4], float2 screen)
+#ifdef POLKA_SHORT_DEPTH
+#include "trial_depth.hlsli"
+#endif
+
+#ifdef POLKA_MESH_DEPTH_HULL
+#define POLKA_MESH_DEPTH_CONFIRM
+#endif
+#ifdef POLKA_MESH_DEPTH_CONFIRM
+#include "meshlet_depth.hlsli"
+#endif
+
+bool Uncovered(Piece piece, float4 sight[4], float2 screen, bool lookAgain)
 {
     float3 low = piece.middle - piece.reach;
     float3 high = piece.middle + piece.reach;
     float4 xs[2] = {sight[0] * low.x, sight[0] * high.x};
     float nearest = -1.0;
+#ifdef POLKA_MESH_DEPTH_CONFIRM
+    bool sound = lookAgain;
+    float4 diagonal = 0.0;
+#endif
     float2 least = 1.0;
     float2 most = -1.0;
     [unroll] for (uint i = 0; i < 8; ++i)
     {
         float4 at = mad(sight[2], i & 4 ? high.z : low.z, mad(sight[1], i & 2 ? high.y : low.y, xs[i & 1])) + sight[3];
+#ifdef POLKA_MESH_DEPTH_CONFIRM
+        sound = sound && all(isfinite(at)) && at.w > 0.0001 && at.z > 0.0;
+#endif
         float per = rcp(at.w);
+#ifdef POLKA_MESH_DEPTH_HULL
+        // With every w positive the projected cube is the convex hull of
+        // its projected corners. Bound both diagonals in screen coordinates.
+        float2 p = at.xy * per;
+        sound = sound && all(abs(p) < 8.0);
+        float2 d = float2(p.x - p.y, p.x + p.y);
+        diagonal = i == 0 ? d.xyxy : float4(min(diagonal.xy, d), max(diagonal.zw, d));
+#endif
         nearest = max(nearest, at.z <= at.w ? at.z * per : 1.0);
         least = min(least, at.xy * per);
         most = max(most, at.xy * per);
@@ -191,10 +217,19 @@ bool Uncovered(Piece piece, float4 sight[4], float2 screen)
     int3 corner = FirstTexel(square);
     int4 x = corner.x + min(int4(0, 1, 2, 3), square.count.x - 1);
     int4 y = corner.y + min(int4(0, 1, 2, 3), square.count.y - 1);
+#ifdef POLKA_SHORT_DEPTH
+    float shut = DepthMinimum(farTex, x, y, corner.z, square.count);
+#else
     float shut = 1.0;
     [unroll] for (uint j = 0; j < 16; ++j)
         shut = min(shut, farTex.Load(int3(x[j & 3], y[j >> 2], corner.z)).x);
-    return nearest >= (all(square.count > 0) ? shut : 1.0);
+#endif
+    bool kept = nearest >= (all(square.count > 0) ? shut : 1.0);
+#ifdef POLKA_MESH_DEPTH_CONFIRM
+    [branch] if (kept && sound && square.finer > 0)
+        return !CoveredAtFinerLevel(least, most, screen, nearest, square, diagonal);
+#endif
+    return kept;
 }
 
 uint Counted(bool kept, uint at)
@@ -213,10 +248,10 @@ void List(bool kept, uint counter, uint start, uint name)
         listBuf[min(at, LAST_ENTRY)] = asfloat(name).xxxx;
 }
 
-bool Kept(Piece piece, uint tests, float3 eye, float3 sun, bool toSun, float4 view[4], float4 lens[4], float4 sight[4], float2 screen)
+bool Kept(Piece piece, uint tests, float3 eye, float3 sun, bool toSun, float4 view[4], float4 lens[4], float4 sight[4], float2 screen, bool fixedPlacement = true)
 {
     bool kept = (!(tests & 1) || FacesUs(piece, eye, sun, toSun)) && (!(tests & 2) || InView(piece, view, lens));
     if (kept && (tests & 4))
-        kept = Uncovered(piece, sight, screen);
+        kept = Uncovered(piece, sight, screen, fixedPlacement && !toSun);
     return kept;
 }

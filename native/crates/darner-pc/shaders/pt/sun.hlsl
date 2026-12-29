@@ -30,11 +30,44 @@ void main(uint3 group : SV_GroupID, uint i : SV_GroupIndex)
     float d = abs(tex(X(42)).Load(loc).x);
     float2 ab = f2(lens,8);
     float z = ab.x / ((ab.y + 1.0) - d);
+    // Audit direct camera rays against the visible surface. Green means the normal
+    // path found it, yellow only the unmasked opaque test, red neither.
+    if ((mode & 16) != 0) {
+        float4 right = f4(camera,0), up = f4(camera,16);
+        float2 clip = mad((float2(pixel)+0.5)*screenSize.zw,float2(2,-2),float2(-1,1));
+        float2 scale = (clip + f2(camera,64)) * float2(right.w,up.w);
+        float3 r = mad(up.xyz,scale.y,right.xyz*scale.x) - f3(camera,32);
+        float target = z * length(r);
+        float eps = 0.045 + 0.006 * target;
+        uint value = 0xff202020u;
+        if (target > 0.1 && target < 30.0) {
+            RayDesc ray;
+            ray.Origin = 0; ray.Direction = normalize(r);
+            ray.TMin = max(0.02, target-eps); ray.TMax = target+eps;
+            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+            q.TraceRayInline(nearAS, RAY_FLAG_NONE, 0xff, ray);
+            while (q.Proceed()) {}
+            Met match;
+            value = (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) ? 0xff2020ffu :
+                nearest(nearAS,0xe5,ray,match) ? 0xff40e020u : 0xff20ffffu;
+        }
+        image.Store(4 * (pixel.y * 2560 + pixel.x), value);
+        return;
+    }
     float3 n = decode_oct_normal(tex(X(52)).Load(loc).yzw);
     float3 sun = -f3(raw_view(Y(0)),272);
     float v = 0;
     uint debugPixel = 0xff302010u;
-    if ((tex_uint(X(25)).Load(loc).y & 7u) != 7u && z > 0 && z < 4096 && dot(n,sun) > 0) {
+    // In overlay mode an unevaluated sample cannot make the native shadow
+    // black. This matters at double-sided leaves, skin and grazing normals.
+    bool receiver = (tex_uint(X(25)).Load(loc).y & 7u) != 7u && z > 0 && z < 4096
+        && all(isfinite(n)) && all(isfinite(sun)) && dot(sun,sun) > 0.5 && dot(n,sun) > 0.0;
+    if (mode == 4u) {
+        if (!receiver) return;
+        // min(0, v) stays zero, even on a trace miss.
+        if (rwtex(X(63))[pixel].x == 0.0) return;
+    }
+    if (receiver) {
         float4 right = f4(camera,0), up = f4(camera,16);
         float2 clip = mad((float2(pixel)+0.5)*screenSize.zw,float2(2,-2),float2(-1,1));
         float2 scale = (clip + f2(camera,64)) * float2(right.w,up.w);

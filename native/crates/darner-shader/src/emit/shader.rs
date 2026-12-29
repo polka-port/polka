@@ -974,13 +974,67 @@ impl Shader {
         }
     }
 
-    /// A mesh program of up to 128 threads and triangles as one of 32 threads, for a host of 32-lane waves, where it can be
+    /// A mesh program of up to 128 threads and triangles as one of 32 or 64 threads, for a host of 32-lane waves, where it can be
     /// (`bitcode::opt::lean`, `lean_fold_mesh`).
     fn fold_mesh(&mut self) {
         let (Some(mesh), Some([threads @ (64 | 96 | 128), 1, 1])) = (self.mesh, self.threads) else { return };
         let alone = mesh.topology == 2 && self.lds_dwords == 0 && self.lds.is_none() && self.wave_size.is_none_or(|w| w == 32);
-        if super::lower::host_uses_wave32() && alone && self.m.lean_fold_mesh(threads / 32, self.t.i32) {
+        if !super::lower::host_uses_wave32() || !alone {
+            return;
+        }
+        // Two independent hardware waves can issue their reads together.
+        // The optional hidden-instance test assumes a single hardware wave.
+        // Keep that path for positions and small shadow outputs.
+        static TWO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let wide = threads == 128 && self.outputs.len() > 3
+            && *TWO.get_or_init(|| std::env::var("POLKA_MESH_TWO_WAVES").is_ok_and(|v| v.trim() == "1"));
+        if wide {
+            if self.m.lean_fold_mesh_as(2, 64, self.t.i32) {
+                self.threads = Some([64, 1, 1]);
+            }
+            return;
+        }
+        if self.m.lean_fold_mesh(threads / 32, self.t.i32) {
             self.threads = Some([32, 1, 1]);
+            // Programs that give the position and at most two things more (the shadows' and the depth's): theirs are the groups of hidden
+            // instances (12-27, a frame of the drive: 14,004 of the sun's 27,403 groups, with nothing left of them behind the clipper).
+            // For a colour pass the same proof works only when the position of every
+            // vertex collapses and no other observable work survives. Use the existing
+            // proof on those larger programs only in an explicitly requested trial.
+            static COLOUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if super::polka::MESH_HIDDEN.on()
+                && (self.outputs.len() <= 3 || *COLOUR.get_or_init(|| std::env::var("POLKA_MESH_COLOUR_HIDDEN").is_ok_and(|v| v.trim() == "1")))
+                && let Some(position) = self.outputs.iter().position(|o| o.kind == 3)
+            {
+                self.m.lean_mesh_hidden(position as u32);
+            }
+        }
+    }
+
+    /// Lowering records each input read before dead code is removed.
+    /// Only narrow the mask of ordinary inputs. Their names, rows and
+    /// interpolation stay the same. Barycentrics have no register and
+    /// can leave the end of the signature without moving another element.
+    fn mark_pixel_reads(&mut self) {
+        const BARY: u8 = 28;
+        let Some((used, corners)) = self.m.pixel_input_reads(self.inputs.len()) else { return };
+        if self.inputs.iter().zip(&used).any(|(e, &mask)| mask & !e.usage != 0) {
+            return;
+        }
+        for (e, &mask) in self.inputs.iter_mut().zip(&used) {
+            if e.kind == 0 {
+                e.usage = mask;
+            }
+        }
+        while let Some(at) = self.inputs.len().checked_sub(1) {
+            let e = &self.inputs[at];
+            if e.kind != BARY || e.row.is_some() || used[at] != 0 {
+                break;
+            }
+            self.inputs.pop();
+        }
+        if !corners && !self.inputs.iter().any(|e| e.kind == BARY) {
+            self.flags &= !flags::BARYCENTRICS;
         }
     }
 
@@ -1044,8 +1098,23 @@ impl Shader {
             if super::lean() && self.threads.is_some() && self.mesh.is_none() && super::polka::early_reads() {
                 self.m.lean_early_reads();
             }
+            // Look at surviving signature accesses before folding mesh groups. Only paired translations have a job.
+            if super::pair_pack::at_finish(&mut self) {
+                use super::bitcode::opt::{DEAD, FOLD, LOADS, REUSE};
+                self.m.optimise_for(passes & (DEAD | FOLD | LOADS | REUSE), wave32, super::host_amd());
+            }
             if super::lean() && super::polka::FOLD_MESH.on() {
                 self.fold_mesh();
+                static QUOTIENTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if self.mesh.is_some() && *QUOTIENTS.get_or_init(|| std::env::var("POLKA_MESH_QUOTIENTS").is_ok_and(|v| v.trim() == "1")) {
+                    self.m.lean_mesh_quotients();
+                }
+            }
+            if super::lean() && self.mesh.is_some() && matches!(self.threads, Some([32 | 64, 1, 1])) {
+                static WATERFALLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *WATERFALLS.get_or_init(|| std::env::var("POLKA_MESH_WATERFALLS").is_ok_and(|v| v.trim() == "1")) {
+                    self.m.mesh_waterfalls();
+                }
             }
             // Nothing but its colours comes of the program, so the tests before it leave what tests after it would: said to the host for
             // every such program of the pack, as the ready pack does. (Coverage, depth, the two bounded depths, stencil.)
@@ -1058,6 +1127,28 @@ impl Shader {
             }
             self.road_normals();
             self.m.moon_schedule();
+            if self.pixel && super::lean() {
+                static EMPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *EMPTY.get_or_init(|| std::env::var("POLKA_EMPTY_QUADS").is_ok_and(|v| v.trim() == "1")) {
+                    self.m.reject_empty_quads();
+                }
+                static LATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *LATE.get_or_init(|| std::env::var("POLKA_LIVE_PIXELS").is_ok_and(|v| v.trim() == "1")) {
+                    self.m.shade_live_pixels();
+                }
+                static QUADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *QUADS.get_or_init(|| std::env::var("POLKA_PIXEL_QUADS").is_ok_and(|v| v.trim() == "1")) {
+                    self.m.compact_quad_votes();
+                }
+                static FINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *FINAL.get_or_init(|| std::env::var("POLKA_FINAL_COLOURS").is_ok_and(|v| v.trim() == "1")) {
+                    self.m.final_pixel_colours();
+                }
+                static READS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *READS.get_or_init(|| std::env::var("POLKA_PIXEL_READS").is_ok_and(|v| v.trim() == "1")) {
+                    self.mark_pixel_reads();
+                }
+            }
             let used = self.m.usage();
             // (A skip is a wave operation the lowering knew nothing of.)
             if used.wave_ops {
@@ -1521,7 +1612,9 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            // A console mesh can reserve group memory without using it. The
+            // validator counts the shared global that we actually emitted.
+            mesh: self.mesh.map(|m| (m, if self.lds.is_some() { self.lds_dwords * 4 } else { 0 })),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
@@ -1592,6 +1685,73 @@ impl Shader {
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
+
+    fn with_barycentrics() -> Shader {
+        let mut s = Shader::new(true);
+        s.flags = flags::WAVE_OPS | flags::BARYCENTRICS;
+        let mut push = |name: &str, kind, row, cols, usage| s.inputs.push(SigElement {
+            name: name.into(), index: 0, kind, comp: 9, interp: 2, row, col: 0, cols, usage, half: false,
+        });
+        push("TEXCOORD", 0, Some(0), 4, 15);
+        push("SV_Position", 3, Some(1), 4, 15);
+        push("SV_Barycentrics", 28, None, 3, 6);
+        s
+    }
+
+    fn pixel_read(s: &mut Shader, id: u32, row: u32, column: u8, op: &str, number: u32) {
+        let last = if number == 137 { s.m.i8(1) } else { s.m.undef(s.t.i32) };
+        let args = [s.m.i32(id), s.m.i32(row), s.m.i8(column), last];
+        s.op(s.entry, op, Attr::ReadNone, s.t.f32, number, &args);
+    }
+
+    #[test]
+    fn pixel_reads_keep_other_system_values_and_the_read_channels() {
+        let mut s = with_barycentrics();
+        pixel_read(&mut s, 0, 0, 3, "loadInput.f32", 4);
+        pixel_read(&mut s, 0, 0, 1, "loadInput.f32", 4);
+        s.mark_pixel_reads();
+        let mut expected = with_barycentrics().inputs;
+        expected.pop();
+        expected[0].usage = 10;
+        assert_eq!(s.inputs, expected);
+        assert_eq!(s.flags, flags::WAVE_OPS);
+    }
+
+    #[test]
+    fn pixel_reads_keep_barycentrics_for_vertex_reads_and_explicit_weights() {
+        for corners in [true, false] {
+            let mut s = with_barycentrics();
+            if corners {
+                pixel_read(&mut s, 0, 0, 2, "attributeAtVertex.f32", 137);
+            } else {
+                pixel_read(&mut s, 2, 0, 2, "loadInput.f32", 4);
+            }
+            s.mark_pixel_reads();
+            assert_eq!(s.flags, flags::WAVE_OPS | flags::BARYCENTRICS);
+            assert_eq!(s.inputs.len(), if corners { 2 } else { 3 });
+            assert_eq!(s.inputs[0].usage, if corners { 4 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn pixel_reads_do_not_move_an_element_or_guess_unknown_inputs() {
+        for (id, row, col, op, number) in [(3, 0, 0, "loadInput.f32", 4), (0, 1, 0, "loadInput.f32", 4),
+                                         (2, 0, 0, "loadInput.f32", 4), (0, 0, 4, "loadInput.f32", 4),
+                                         (0, 0, 0, "evalSnapped.f32", 87)] {
+            let mut s = with_barycentrics();
+            pixel_read(&mut s, id, row, col, op, number);
+            s.mark_pixel_reads();
+            assert_eq!(s.inputs, with_barycentrics().inputs);
+            assert_eq!(s.flags, with_barycentrics().flags);
+        }
+        let mut s = with_barycentrics();
+        s.inputs.swap(1, 2);
+        let last = s.inputs[2].clone();
+        s.mark_pixel_reads();
+        assert_eq!(s.inputs[2], last);
+        assert_eq!(s.inputs[1].kind, 28);
+        assert_ne!(s.flags & flags::BARYCENTRICS, 0);
+    }
 
     fn slow_op(
         s: &mut Shader,

@@ -15,6 +15,7 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitOnAddress, WakeByAddre
 use super::files::File;
 use super::reads_shield as shield;
 use super::store::{Key, Place, Store};
+use super::warm::{self, Warm};
 use crate::render::{Landing, landed, landing};
 
 #[path = "reads_disk.rs"]
@@ -305,6 +306,8 @@ struct Reads {
     numbers: AtomicU64,
     /// (There for good, as this is.)
     store: Option<&'static Store>,
+    /// Streams unpacked a short time ago ([`warm`]).
+    warm: Warm,
     tables: Option<Tables>,
     counts: Counts,
     /// What each read took until it was in its place, for whoever measures it.
@@ -381,6 +384,7 @@ impl Reads {
             places: Mutex::default(),
             numbers: AtomicU64::new(1),
             store,
+            warm: Warm::asked(),
             tables,
             counts: Counts::default(),
             #[cfg(test)]
@@ -426,7 +430,10 @@ impl Reads {
             return if n == 1 { self.more.notify_one() } else { self.more.notify_all() };
         };
         // (What does not come from the disk, or not in the plain way, is for the threads at once.)
-        let (reads, others): (Vec<_>, Vec<_>) = reads.into_iter().partition(|u| disk.takes(&u.read) && !matches!(u.landing, Landing::Across));
+        // (Nor a stream that was unpacked a short time ago: its bytes are here.)
+        let warm = |read: &Read| self.streamed(read).is_some_and(|key| self.warm.has(&key));
+        let (reads, others): (Vec<_>, Vec<_>) =
+            reads.into_iter().partition(|u| disk.takes(&u.read) && !matches!(u.landing, Landing::Across) && !warm(&u.read));
         if !reads.is_empty() {
             lock(&self.lanes).add(lane, reads.into_iter());
             disk.wakes();
@@ -555,7 +562,7 @@ impl Reads {
                         out[..stored].copy_from_slice(part(stored));
                         stored
                     }
-                    _ => match self.unpack(read, part(stored), out, &mut room.unpacker) {
+                    _ => match self.unpack_kept(read, part(stored), out, &mut room.unpacker) {
                         Ok(n) => {
                             self.keeps(read, &out[..n]);
                             n
@@ -630,6 +637,9 @@ impl Reads {
             self.have(read, out)?;
             return Ok(stored);
         }
+        if let Some(n) = self.streamed(read).and_then(|key| self.warm.get(&key, out)) {
+            return Ok(n);
+        }
         let Room { packed, other, unpacker } = room;
         if let (Packing::Blocks(format), Source::File(file, at), Some(store)) = (read.packing, read.from, &self.store) {
             let key = Key::new(file, at, read.stored, read.bytes, format);
@@ -650,9 +660,36 @@ impl Reads {
                 &*packed
             }
         };
-        let n = self.unpack(read, packed, out, unpacker)?;
+        let n = self.unpack_kept(read, packed, out, unpacker)?;
         self.keeps(read, &out[..n]);
         Ok(n)
+    }
+
+    /// How a stream's bytes are kept for a while ([`warm`]), if they are.
+    fn streamed(&self, read: &Read) -> Option<warm::Key> {
+        if read.packing != Packing::Stream || read.stored == 0 || read.to == 0 || !self.warm.takes(read.bytes as usize) {
+            return None;
+        }
+        Some(match read.from {
+            Source::File(file, at) => warm::Key::File(Key::new(file, at, read.stored, read.bytes, 0)),
+            // SAFETY: the engine's memory, which has as many bytes until the read has landed.
+            Source::Memory(at) => warm::Key::of_memory(unsafe { std::slice::from_raw_parts(at as *const u8, read.stored as usize) }, read.bytes),
+        })
+    }
+
+    /// As [`Self::unpack`]; a stream that is kept for a while is unpacked beside its place, for the card's memory is slow to read. (From Tequila's
+    /// native `system/reads.rs`, GPL-3.0-or-later.)
+    fn unpack_kept(&self, read: &Read, packed: &[u8], out: &mut [u8], unpacker: &mut Option<darner_deflate::Decompressor>) -> Result<usize, Wrong> {
+        match self.streamed(read).and_then(|key| Some((key, Warm::room(out.len())?))) {
+            Some((key, mut there)) => {
+                let n = self.unpack(read, packed, &mut there, unpacker)?;
+                there.truncate(n);
+                out[..n].copy_from_slice(&there);
+                self.warm.put(key, there);
+                Ok(n)
+            }
+            None => self.unpack(read, packed, out, unpacker),
+        }
     }
 
     /// Unpacks these bytes of a read, and says how many that are then.
@@ -796,7 +833,7 @@ impl Reads {
             LATE.as_millis(),
             super::files::AGAIN.load(Relaxed),
             take(&counts.failed),
-            self.store.map_or_else(|| "nothing is kept".into(), |store| format!("{}{}", store.line(), self.worth())),
+            format!("{}; {}", self.store.map_or_else(|| "nothing is kept".into(), |store| format!("{}{}", store.line(), self.worth())), self.warm.line()),
         )
     }
 

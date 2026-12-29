@@ -557,7 +557,7 @@ export const graphicsTabFields: string[] = [
   'allowTearing',
   'vsync',
   'frame_rate',
-  'frame_pacing',
+  'pace',
   'gamma',
   'perf_overlay',
   'panel_scale',
@@ -779,7 +779,7 @@ export const friendlyDescriptions: Record<string, string> = {
   hdr_paper_white: 'Brightness of the HUD, menus and overlays in HDR.',
   resolution: '',
   frame_rate: '',
-  frame_pacing: 'Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.',
+  pace: 'Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.',
   upscaler: '',
   upscaler_mode: 'Higher quality looks sharper. Performance gives more FPS.',
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
@@ -887,6 +887,9 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '40', label: '40' },
     { value: '60', label: '60' },
     { value: '120', label: '120' },
+    { value: '144', label: '144' },
+    { value: '240', label: '240' },
+    { value: 'unlimited', label: 'Unlimited' },
   ],
   perf_overlay: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
@@ -1196,8 +1199,8 @@ const renderScales = new Map([
   ['balanced', 0.58], ['performance', 0.5], ['ultra performance', 1 / 3],
 ])
 
-export function defaultUpscalerMode(profile: string): string {
-  return profile === 'series-s' ? 'quality' : 'performance'
+export function defaultUpscalerMode(_profile: string): string {
+  return 'quality'
 }
 
 // Preview the requested size. F9 reports the actual dispatch after any backend fallback.

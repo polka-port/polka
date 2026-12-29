@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import {
-  benchmarkHistory, deleteBenchmarkRun, openBenchmarkRun, saveBenchmarkReport, startBenchmark, stopBenchmark,
+  benchmarkHistory, benchmarkPictures, deleteBenchmarkRun, openBenchmarkRun, saveBenchmarkReport, startBenchmark, stopBenchmark,
   type BenchmarkOverview, type BenchmarkRun, type BenchmarkVariant,
 } from '../api/benchmark'
 import { backendText } from '../backend-text'
@@ -8,7 +8,7 @@ import { confirmAction } from '../confirm'
 import { icons } from '../controls'
 import { flushPendingWrites } from '../flush'
 import { getLanguage, t } from '../i18n'
-import { el, formatChoiceLabel, isBusyProcess, resolutionOptions, tx } from '../render'
+import { el, formatChoiceLabel, isBusyProcess, isNvidiaGpu, resolutionOptions, tx } from '../render'
 import { shadersReady } from '../preparation'
 import { state } from '../state'
 import { esc } from '../ui'
@@ -42,7 +42,10 @@ const SAVED: [string, string][] = [
   ['texture_detail', 'Texture detail'],
   ['frame_rate', 'Frame-rate cap'],
   ['vsync', 'VSync'],
-  ['frame_pacing', 'Smooth frame pacing'],
+  ['frame_pacing', 'Smooth frame pacing'], // Earlier reports
+  ['pace', 'Frame pacing'],
+  ['sync_interval', 'Sync interval'],
+  ['depth_of_field', 'Depth of field'],
   ['reflex', 'NVIDIA Reflex'],
   ['dlss_preset', 'DLSS SR preset'],
   ['ray_reconstruction', 'Ray Reconstruction'],
@@ -63,6 +66,8 @@ const page = {
   repeats: 1,
   warmup: true,
   uncapped: true,
+  // PortWatch's test rules (1440p to 4K): on unless turned off.
+  portwatch: true,
   variants: [] as BenchmarkVariant[],
   open: undefined as number | undefined, // -1 is the current settings
   historyCacheDir: '',
@@ -101,6 +106,7 @@ async function refresh(): Promise<void> {
     const history = await benchmarkHistory(cacheDir)
     if (cacheDir !== state.config.paths.cacheDir) return
     page.history = history
+    loadPictures()
     if (!active()) page.stopping = false
   } catch (reason) {
     page.error = String(reason)
@@ -265,7 +271,10 @@ function renderOptions(disabled: boolean): string {
       </div>
       ${switchRow('warmup', 'Warm-up run', page.warmup, disabled)}
       ${switchRow('uncapped', 'Uncapped frame rate', page.uncapped, disabled)}
+      ${switchRow('portwatch', 'PortWatch preset (1440p → 4K)', page.portwatch, disabled)}
+      ${page.portwatch ? `<p class="setting-desc">${tx('Output 3840×2160, {0} Quality (renders 2560×1440), Series X with ray tracing, no Ray Reconstruction, no frame generation. Windows is put at 3840×2160 for the series and put back after it. On a smaller screen turn on DSR (2.25x DL on 1440p) or VSR in the driver first.', isNvidiaGpu() ? 'DLSS' : 'FSR')}</p>` : ''}
       <p class="setting-desc">${tx('Frame generation is always off: VIrage measures rendered frames only.')}</p>
+      <p class="setting-desc">${tx('Polka backs up existing saves once per series. Every run starts from a fresh copy.')}</p>
     </div>
   </section>`
 }
@@ -333,6 +342,56 @@ function renderLatest(): string {
       <thead><tr><th>${tx('Configuration')}</th><th>${tx('Runs')}</th><th>FPS</th><th>p95 (ms)</th><th>p99 (ms)</th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
+  </section>`
+}
+
+// The pictures of the latest finished run and of the three before it, made once a run has ended.
+const pictures = new Map<string, { report: string; sheet: string } | 'loading' | 'none'>()
+
+function recent(): BenchmarkRun[] {
+  return page.history.runs.filter(run => !run.warmup && run.status === 'complete').slice(0, 4)
+}
+
+function loadPictures(): void {
+  if (active()) return
+  for (const run of recent()) {
+    if (pictures.has(run.id)) continue
+    pictures.set(run.id, 'loading')
+    benchmarkPictures(run.id).then(got => {
+      const url = (part: BlobPart, type: string) => URL.createObjectURL(new Blob([part], { type }))
+      pictures.set(run.id, got.report || got.sheet
+        ? { report: got.report ? url(new Uint8Array(got.report), 'image/png') : '', sheet: got.sheet ? url(got.sheet, 'image/svg+xml') : '' }
+        : 'none')
+    }).catch(reason => {
+      console.error('benchmark: loadPictures: the pictures of run', run.id, 'could not be made:', reason)
+      pictures.set(run.id, 'none')
+    }).finally(redraw)
+  }
+}
+
+function renderPictures(): string {
+  const runs = recent()
+  if (!runs.length) return ''
+  const blocks = runs.map((run, index) => {
+    const got = pictures.get(run.id)
+    const body = got === undefined || got === 'loading'
+      ? `<p class="setting-desc">${tx('Making the pictures…')}</p>`
+      : got === 'none'
+        ? `<p class="setting-desc">${tx('This run has no VIrage report to show.')}</p>`
+        : `<div class="bench-pictures">
+            ${got.sheet ? `<img src="${got.sheet}" alt="${tx('VIrage sheet')}" loading="lazy">` : ''}
+            ${got.report ? `<img src="${got.report}" alt="${tx('VIrage report')}" loading="lazy">` : ''}
+          </div>`
+    return `<div class="bench-result">
+      <div class="bench-result-head"><strong>${tx(index ? 'Earlier' : 'Latest')}</strong>
+        <span>${esc(date(run.started))} · ${esc(trackName(run.track))} · ${run.summary ? number(run.summary.fps_mean) + ' FPS' : '—'}</span>
+        <button type="button" class="btn sm" data-bench-folder="${esc(run.id)}">${tx('Open folder')}</button></div>
+      ${body}
+    </div>`
+  }).join('')
+  return `<section class="card">
+    <div class="card-head"><h2 class="card-title">${tx('Results')}</h2></div>
+    ${blocks}
   </section>`
 }
 
@@ -421,7 +480,7 @@ function renderStatus(reason: string, busy: boolean): string {
 function renderBenchmark(): string {
   const busy = active()
   const reason = busy ? '' : blocked()
-  const downloading = page.history.downloading || (page.pending && !page.history.virageInstalled)
+  const downloading = page.history.downloading
   const head = busy
     ? `<span class="setting-desc" role="status">${tx(page.stopping ? 'Stopping…' : downloading ? 'Downloading VIrage…' : 'Running…')}</span>
        <button type="button" class="btn" data-bench-stop${page.stopping ? ' disabled' : ''}>${icons.stop}${tx('Stop')}</button>`
@@ -436,8 +495,9 @@ function renderBenchmark(): string {
       <div><h1 id="bench-title">${tx('Benchmark')}</h1><button type="button" class="bench-link" data-bench-link>${brand} · The VIrage Team · GPLv3+</button></div>
       <div class="bench-actions">${head}</div>
     </div>
-    ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('First run downloads VIrage (~6.4 MB) from GTA Hub.')}</p>` : ''}
+    ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('VIrage is included with Polka.')}</p>` : ''}
     ${status ? `<div class="page-cols"><div class="page-main bench-main">${options}</div><div class="bench-aside">${status}</div></div>` : `<div class="bench-main">${options}</div>`}
+    ${renderPictures()}
     ${renderLatest()}
     ${renderHistory()}
   </div>`
@@ -452,12 +512,20 @@ async function start(): Promise<void> {
   try {
     await flushPendingWrites()
     if (page.stopping) return
-    await startBenchmark(state.config, {
+    // The PortWatch preset: a 4K output drawn from 1440p by the upscaler's Quality mode, the Series X profile (ray tracing on), no Ray Reconstruction.
+    const config = page.portwatch
+      ? { ...state.config, launch: { ...state.config.launch, resolution: '3840x2160', console: 'series-x' } }
+      : state.config
+    await startBenchmark(config, {
       track: page.track,
       repeats: page.repeats,
       warmup: page.warmup,
       uncapped: page.uncapped,
       variants: page.variants,
+      overrides: page.portwatch
+        ? { upscaler: isNvidiaGpu() ? 'dlss' : 'fsr', upscaler_mode: 'quality', ray_reconstruction: 'off' }
+        : {},
+      supersampled: page.portwatch,
     })
   } catch (reason) {
     page.error = String(reason)
@@ -621,6 +689,7 @@ function onChange(event: Event): void {
     const checked = (target as HTMLInputElement).checked
     if (data.benchSwitch === 'warmup') page.warmup = checked
     else if (data.benchSwitch === 'uncapped') page.uncapped = checked
+    else if (data.benchSwitch === 'portwatch') page.portwatch = checked
     else if (data.benchSwitch === 'showWarmup') page.showWarmup = checked
   } else return
   event.stopPropagation()

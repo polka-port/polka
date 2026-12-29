@@ -916,6 +916,10 @@ fn a_heap_handle_on_an_index_lanes_may_not_agree_on_stays_in_its_branch() {
 /// The waterfall: a loop over the first lane's copy of a two-word key, sampling with
 /// handles made before it.
 fn waterfall() -> (Module, usize) {
+    waterfall_key(false, false)
+}
+
+fn waterfall_key(in_loop: bool, wrong: bool) -> (Module, usize) {
     let Kit { mut m, b: entry, writes, .. } = kit();
     let i32t = m.int(32);
     let i64t = m.int(64);
@@ -933,15 +937,16 @@ fn waterfall() -> (Module, usize) {
     let d3 = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0, k0]);
     let srv = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadOnly, h_ty, 218, &[k0, k0, bfalse, bfalse]);
     let smp = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadOnly, h_ty, 218, &[k1, btrue, bfalse, bfalse]);
-    let z0 = m.cast(entry, Cast::ZExt, d0, i64t);
-    let z1 = m.cast(entry, Cast::ZExt, d1, i64t);
-    let s1 = m.bin(entry, Bin::Shl, z1, k32);
-    let p0 = m.bin(entry, Bin::Or, z0, s1);
-    let z2 = m.cast(entry, Cast::ZExt, d2, i64t);
-    let z3 = m.cast(entry, Cast::ZExt, d3, i64t);
-    let s3 = m.bin(entry, Bin::Shl, z3, k32);
-    let p1 = m.bin(entry, Bin::Or, z2, s3);
     let hdr = m.new_block();
+    let key = if in_loop { hdr } else { entry };
+    let z0 = m.cast(key, Cast::ZExt, d0, i64t);
+    let z1 = m.cast(key, Cast::ZExt, d1, i64t);
+    let s1 = m.bin(key, Bin::Shl, z1, k32);
+    let p0 = m.bin(key, Bin::Or, z0, s1);
+    let z2 = m.cast(key, Cast::ZExt, if wrong { d0 } else { d2 }, i64t);
+    let z3 = m.cast(key, Cast::ZExt, d3, i64t);
+    let s3 = m.bin(key, Bin::Shl, z3, k32);
+    let p1 = m.bin(key, Bin::Or, z2, s3);
     let exit = m.new_block();
     m.terminate(entry, Term::Br(hdr));
     let i_phi = m.phi(hdr, i32t);
@@ -982,6 +987,42 @@ fn waterfall() -> (Module, usize) {
     m.call(exit, writes, vec![sum, k0]);
     m.terminate(exit, Term::Ret);
     (m, hdr)
+}
+
+#[test]
+fn mesh_waterfalls_need_the_same_key_in_both_lanes() {
+    let (mut m, hdr) = waterfall_key(true, true);
+    assert!(!m.mesh_waterfalls());
+    assert!(m.reached()[hdr]);
+    m.write();
+}
+
+#[test]
+fn mesh_waterfalls_keep_the_sample_once_and_the_other_values() {
+    let (mut m, hdr) = waterfall_key(true, false);
+    assert!(m.reached()[hdr]);
+    assert!(m.mesh_waterfalls());
+    assert!(!m.reached()[hdr]);
+    assert_eq!(calls_reached(&m, "dx.op.waveReadLaneFirst.i32"), 0);
+    assert_eq!(calls_reached(&m, "dx.op.sampleLevel.f32"), 1);
+    assert!(!m.mesh_waterfalls());
+    m.write();
+}
+
+#[test]
+fn mesh_waterfalls_keep_a_short_loop() {
+    let (mut m, hdr) = waterfall();
+    let short = m.i32(8);
+    for id in m.blocks[hdr].body.clone() {
+        if let Op::Cmp(pred::IULT, a, _) = m.insts[id as usize].op {
+            m.insts[id as usize].op = Op::Cmp(pred::IULT, a, short);
+        }
+    }
+    m.optimise(DEFAULT);
+    assert!(!m.mesh_waterfalls());
+    assert!(m.reached()[hdr]);
+    assert_eq!(calls_reached(&m, "dx.op.waveReadLaneFirst.i32"), 4);
+    m.write();
 }
 
 #[test]

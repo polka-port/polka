@@ -18,12 +18,15 @@
 // Results are the pack's to the last place of the formats; the slices are written by several pixels of a 3x3 cell when they are equally
 // far, there the last one wins, as in the title's own program, and which one that is changes from run to run.
 
-#ifndef GATHER_CLASS
-#error GATHER_CLASS is 0, 1, 2 or 3
+// The second set of tile lists has the same shading. Keep the full
+// class for the tile offset and only the low bits for the shader shape.
+#if !defined(GATHER_CLASS) || !((GATHER_CLASS >= 0 && GATHER_CLASS <= 3) || GATHER_CLASS == 16 || GATHER_CLASS == 18 || GATHER_CLASS == 19)
+#error GATHER_CLASS is 0, 1, 2, 3, 16, 18 or 19
 #endif
-#define AHEAD (GATHER_CLASS & 2)
-#define SHADOW_FIRST (GATHER_CLASS == 0)
-#if GATHER_CLASS == 0
+#define GATHER_SHAPE (GATHER_CLASS & 3)
+#define AHEAD (GATHER_SHAPE & 2)
+#define SHADOW_FIRST (GATHER_SHAPE == 0)
+#if GATHER_SHAPE == 0
 #define TAPS_AT_ONCE 3u
 #else
 #define TAPS_AT_ONCE 2u
@@ -33,13 +36,13 @@
 #else
 #define WHERE(c) [branch] if (c)
 #endif
-#define GATHER_LIGHTS (GATHER_CLASS & 1)
-#define GATHER_CLOUDS (GATHER_CLASS & 2)
-#if GATHER_CLASS == 0
+#define GATHER_LIGHTS (GATHER_SHAPE & 1)
+#define GATHER_CLOUDS (GATHER_SHAPE & 2)
+#if GATHER_SHAPE == 0
 #define REG(a, b, c, d) a
-#elif GATHER_CLASS == 1
+#elif GATHER_SHAPE == 1
 #define REG(a, b, c, d) b
-#elif GATHER_CLASS == 2
+#elif GATHER_SHAPE == 2
 #define REG(a, b, c, d) c
 #else
 #define REG(a, b, c, d) d
@@ -872,6 +875,10 @@ float3 wholeLight(Step k, Medium m, Air o, float3 before, out float3 extAll)
     return source;
 }
 
+#ifdef POLKA_FOG_ROWS
+#include "trial_depth.hlsli"
+#endif
+
 uint tableSlot(uint entry) { return min(slotTables.Load(((ud[1].y >> 5u) + entry) << 2u) & 0x0fffffffu, 999999u); }
 
 [WaveSize(32)]
@@ -917,8 +924,13 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint2 tileAt = uint2((tile << 3u) & 2040u, ((tile >> 8u) & 255u) << 2u);
     uint2 px = tileAt + tid.xy;
     uint2 cell = (px * 43691u) >> 17u;          // px / 3
+#ifndef POLKA_FOG_ROWS
     uint2 at = cell * 3u;
+#endif
     float2 own = tileDepth.Load(int3(px, 0)).xy;
+#ifdef POLKA_FOG_ROWS
+    float cellMaximum = CellMaximum(tileDepth, tileAt, cell);
+#else
     float d0 = tileDepth.Load(int3(at, 0)).y;
     float d1 = tileDepth.Load(int3(at + uint2(1u, 0u), 0)).y;
     float d2 = tileDepth.Load(int3(at + uint2(2u, 0u), 0)).y;
@@ -928,6 +940,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     float d6 = tileDepth.Load(int3(at + uint2(0u, 2u), 0)).y;
     float d7 = tileDepth.Load(int3(at + uint2(1u, 2u), 0)).y;
     float d8 = tileDepth.Load(int3(at + uint2(2u, 2u), 0)).y;
+#endif
     cam0 = WaveReadLaneFirst(cam0);
     cam16 = WaveReadLaneFirst(cam16);
     cam32 = WaveReadLaneFirst(cam32);
@@ -940,7 +953,11 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     gPlanet = sliceScale.zw;
     float depth = own.y;
     // The farthest pixel of a 3x3 cell writes the cell's slices.
+#ifdef POLKA_FOG_ROWS
+    bool writesSlices = depth == cellMaximum;
+#else
     bool writesSlices = depth == max(max(max(max(max(max(max(max(max(0.0f, d0), d1), d2), d3), d4), d5), d6), d7), d8);
+#endif
 
     uint kind = uint(own.x);
     uint2 full = px << 1u;

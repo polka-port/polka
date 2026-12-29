@@ -52,6 +52,8 @@ pub(super) fn configure_for_vendor(
     kind: Kind,
     vendor_id: Option<u32>,
 ) -> Result<bool> {
+    ensure!(kind != Kind::Profile || crate::platform::DRIVER_PROFILE,
+        "The native core does not support the NVIDIA shader profile.");
     let nvidia = vendor_id == Some(0x10de);
     ensure!(
         kind != Kind::Profile || nvidia,

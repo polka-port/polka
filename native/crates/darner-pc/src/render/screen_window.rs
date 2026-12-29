@@ -38,6 +38,79 @@ const LINE: usize = 4;
 /// A present that Windows refused because of the queue its buffer was written on.
 const WRONG_QUEUE: windows::core::HRESULT = windows::core::HRESULT(0x887a_002bu32 as i32);
 
+/// (`POLKA_PANEL_CHECK=2`, a measurement: every picture the window shows is read back and looked at.)
+fn looked() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| std::env::var("POLKA_PANEL_CHECK").is_ok_and(|v| v.trim() == "2"))
+}
+
+/// (The same measurement, `POLKA_PANEL_CHECK=3`: read back without a wait, and looked at when the card is through with it.)
+fn looked_later() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| std::env::var("POLKA_PANEL_CHECK").is_ok_and(|v| v.trim() == "3"))
+}
+
+/// What a picture was drawn with.
+struct Drawn {
+    number: u64,
+    list: usize,
+    sent: u64,
+    pane: Arc<Pane>,
+    last: [u64; 3],
+    /// Pictures since the panel was another one.
+    age: u32,
+    size: [u32; 2],
+    pitch: usize,
+}
+
+impl Drawn {
+    fn of(frame: &Frame, list: usize, sent: u64, size: [u32; 2], pitch: usize) -> Option<Drawn> {
+        static BEFORE: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+        let pane = frame.panes.iter().find(|p| p.size[1] > 700)?.clone();
+        let age = if BEFORE[0].swap(Arc::as_ptr(&pane) as usize, Relaxed) == Arc::as_ptr(&pane) as usize { BEFORE[1].fetch_add(1, Relaxed) + 1 } else {
+            BEFORE[1].store(0, Relaxed);
+            0
+        };
+        Some(Drawn { number: frame.number, list, sent, pane, last: SHEET_LAST.each_ref().map(|n| n.load(Relaxed)), age: age as u32, size, pitch })
+    }
+}
+
+static LATER: Mutex<std::collections::VecDeque<(u64, Option<Drawn>, ID3D12Resource)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// (The same measurement: whether the large panel came out as stripes in the picture shown, and if so, with what it was drawn.)
+fn look(d: &Drawn, rows: &[u8]) {
+    static SEEN: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+    let (pane, pitch) = (&d.pane, d.pitch);
+    let each = (pitch / d.size[0].max(1) as usize).max(1);
+    let (x, y, w, h) = (pane.at[0] as usize, pane.at[1] as usize, pane.size[0] as usize, pane.size[1] as usize);
+    let row = |n: usize| rows.get((y + n) * pitch + x * each..(y + n) * pitch + (x + w) * each).unwrap_or(&[]);
+    let jumps = row(399).chunks(each).zip(row(399).chunks(each).skip(1)).filter(|(a, b)| (i32::from(a[0]) - i32::from(b[0])).abs() > 50).count();
+    let striped = jumps >= 6 && (400..430).all(|n| row(n) == row(399));
+    let n = SEEN[0].fetch_add(1, Relaxed) + 1;
+    let was = SEEN[2].swap(u32::from(striped), Relaxed) != 0;
+    if striped {
+        SEEN[1].fetch_add(1, Relaxed);
+    }
+    if (striped || was || d.age == 0) && SEEN[3].fetch_add(1, Relaxed) < 1500 {
+        // Where the rows begin to be the same, and the columns.
+        let mut first = h - 1;
+        while striped && first > 0 && row(first - 1) == row(h - 1) {
+            first -= 1;
+        }
+        let column = |c: usize| (0..first.min(h)).map(move |n| &row(n)[c * each..(c + 1) * each]);
+        let mut left = w - 1;
+        while striped && left > 0 && column(left - 1).eq(column(w - 1)) {
+            left -= 1;
+        }
+        tracing::info!(
+            "panel look: frame {} is {}: age {}, list {}, sent {}, pane {:x} {:?} at {:?}, sheet {} at {:x} written now {}; rows the same from {first}, columns from {left}; {} of {n} striped",
+            d.number, if striped { "STRIPED" } else if was { "whole again" } else { "whole" }, d.age, d.list, d.sent, Arc::as_ptr(pane) as usize, pane.size, pane.at, d.last[0], d.last[1], d.last[2], SEEN[1].load(Relaxed)
+        );
+    } else if n % 500 == 0 {
+        tracing::info!("panel look: {} of {n} striped", SEEN[1].load(Relaxed));
+    }
+}
+
 /// A frame that is ready to be shown.
 pub(super) struct Frame {
     /// They count up from 1.
@@ -153,6 +226,7 @@ impl Stage {
             sheets: Vec::new(),
             air: Air::new(device)?,
             presents: 0,
+            cadence: cadence::Batch::default(),
             beside: reflex::Beside::default(),
             layers: None,
             watch: Watch::default(),
@@ -216,7 +290,7 @@ impl Stage {
         };
         self.open.store(true, Release);
         let white = if chain.white > 0.0 { format!(", in HDR with white at {} nits", chain.white) } else { String::new() };
-        let refresh = if chain.tears { ", not held by the screen's refresh" } else { "" };
+        let refresh = if chain.past_refresh() { ", tearing available" } else { "" };
         self.line().told.chain = Some(format!("{}x{} of format {}{refresh}{white}", size[0], size[1], format.0));
         Ok(chain.white)
     }
@@ -571,6 +645,7 @@ pub(super) struct Window {
     pub(super) sheets: Vec<Sheet>,
     pub(super) air: Air,
     presents: u64,
+    cadence: cadence::Batch,
     beside: reflex::Beside,
     /// For Streamline.
     layers: Option<Layers>,
@@ -689,15 +764,26 @@ impl Window {
         let read = unsafe {
             barrier(&list, buffer, Use::Shown, Use::Target);
             self.pass.draw(&self.device, &list, n as u32, *view, frame.canvas, pictures.size, chain.format, &laid, Draws::Whole)?;
+            // (`POLKA_PANEL_CHECK=1`, a measurement: which panels a frame has, whenever they are others than the frame before had.)
+            if std::env::var("POLKA_PANEL_CHECK").is_ok_and(|v| v.trim() == "1") {
+                static LAST: Mutex<Vec<(usize, [u32; 2], [u32; 2])>> = Mutex::new(Vec::new());
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let now: Vec<_> = frame.panes.iter().map(|p| (Arc::as_ptr(p) as usize, p.at, p.size)).collect();
+                let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                if *last != now && SAID.fetch_add(1, Relaxed) < 400 {
+                    tracing::info!("panel check: frame {} ({:?}) has {:x?}, the one before {:x?}", frame.number, one == One::Real, now, *last);
+                }
+                *last = now;
+            }
             for pane in &frame.panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
                 // (The picture is shown without it, then.)
-                if let Err(why) = sheet.and_then(|at| self.pass.lay(&self.device, &list, chain.format, pane, at, chain.white, false)) {
+                if let Err(why) = sheet.and_then(|at| self.pass.lay(&self.device, &list, chain.format, pane, at, n as u32, false)) {
                     stage.note(format!("a panel: {why}"));
                 }
             }
             let mut now = Use::Target;
-            let read = if frame.shot && one == One::Real {
+            let read = if (frame.shot || looked() || looked_later()) && one == One::Real {
                 barrier(&list, buffer, now, Use::CopiedFrom);
                 now = Use::CopiedFrom;
                 Some(read_back(&self.device, &list, buffer)?)
@@ -720,7 +806,7 @@ impl Window {
                         self.pass.draw(&self.device, &list, n as u32, place, frame.canvas, pictures.size, format, &laid, draws)?;
                         for pane in frame.panes.iter().filter(|_| draws == Draws::Above) {
                             let at = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue())?;
-                            self.pass.lay(&self.device, &list, format, pane, at, chain.white, true)?;
+                            self.pass.lay(&self.device, &list, format, pane, at, n as u32, true)?;
                         }
                         barrier(&list, texture, Use::Target, Use::Shown);
                     }
@@ -745,8 +831,31 @@ impl Window {
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         let mut shot = None;
         if let Some((bytes, footprint)) = read {
-            self.air.settle(&self.queue)?;
-            shot = Some(Shot { size: chain.size, format: chain.format, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white });
+            let drawn = Drawn::of(frame, n, self.air.n, chain.size, footprint.RowPitch as usize);
+            if looked_later() && !frame.shot {
+                let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+                // (The copy lives until the card is through with the list that fills it, whether it is looked at or not.)
+                later.push_back((self.air.n, drawn, bytes));
+                // SAFETY: a plain query.
+                let done = unsafe { self.air.fence.GetCompletedValue() };
+                while later.front().is_some_and(|(sent, _, _)| *sent <= done) {
+                    if let Some((_, Some(d), bytes)) = later.pop_front() {
+                        match mapped(&bytes) {
+                            Ok(rows) => look(&d, &rows),
+                            Err(why) => tracing::warn!("panel look: a picture could not be read back: {why}"),
+                        }
+                    }
+                }
+            } else {
+                self.air.settle(&self.queue)?;
+                let rows = mapped(&bytes)?;
+                if let Some(drawn) = drawn.filter(|_| looked()) {
+                    look(&drawn, &rows);
+                }
+                if frame.shot {
+                    shot = Some(Shot { size: chain.size, format: chain.format, pitch: footprint.RowPitch as usize, rows, white: chain.white });
+                }
+            }
         }
         let streams = streams.is_some_and(|(count, formats)| match streamline::on(count, formats) {
             Ok(_) => true,
@@ -766,7 +875,8 @@ impl Window {
         }
         let began = Instant::now();
         let done = chain.present(frame.free);
-        slow::spent(On::Present, began.elapsed());
+        let finished = Instant::now();
+        slow::spent(On::Present, finished.duration_since(began));
         if tells {
             reflex::present_end(frame.reflex);
         } else if marked {
@@ -774,7 +884,8 @@ impl Window {
         }
         #[cfg(test)]
         let done = if self.refuses == Some(self.presents) && stage.has_own_queue() { Err(WRONG_QUEUE.into()) } else { done };
-        done.map_err(Failed::Present)?;
+        let call = done.map_err(Failed::Present)?;
+        self.cadence.add(call, began, finished, streams);
         self.presents += 1;
         frames::given(!own);
         if streams {

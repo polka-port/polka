@@ -429,6 +429,8 @@ impl Light {
 /// [`Target::MipBias`]: by how much smaller than the output the scene is drawn for the upscaler, less one level; and without that level.
 pub const MIP_AUTO: f64 = 100.0;
 pub const MIP_AUTO_SOFT: f64 = 101.0;
+/// The same: nothing, not even what the engine itself adds for its upscaler ("off" leaves that as it is).
+pub const MIP_NONE: f64 = 102.0;
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
@@ -631,6 +633,7 @@ const MIP_BIASES: &[Choice] = &[
     c("off", 0.0),
     c("auto", MIP_AUTO),
     c("auto-soft", MIP_AUTO_SOFT),
+    c("0", MIP_NONE),
     c("-3", -3.0),
     c("-2.75", -2.75),
     c("-2.5", -2.5),
@@ -1945,8 +1948,9 @@ mod tests {
         assert_eq!(def.when, When::Now);
         assert_eq!(def.env, Some("DARNER_PANEL_SCALE"));
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
-        assert_eq!(def.choices.len(), 7);
-        for (choice, percent) in def.choices.iter().zip([50, 75, 100, 125, 150, 200, 250]) {
+        let steps = [50, 60, 70, 75, 80, 90, 100, 110, 120, 125, 130, 140, 150, 200, 250];
+        assert_eq!(def.choices.len(), steps.len());
+        for (choice, percent) in def.choices.iter().zip(steps) {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }

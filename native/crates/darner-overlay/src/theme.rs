@@ -89,23 +89,26 @@ impl Theme {
         }
     }
 
+    /// The launcher's default (its `ember`, named Polka there): near black, one pink accent (the design of 2026-12-27).
     pub const EMBER: Self = Self {
-        bg: Rgb::hex(0x0c0b0a),
-        panel: Rgb::hex(0x141210),
-        surface: Rgb::hex(0x1c1917),
-        hover: Rgb::hex(0x26221f),
-        line: Rgb::hex(0x2a2522),
-        line_strong: Rgb::hex(0x433b35),
-        fg: Rgb::hex(0xf5f2ee),
-        muted: Rgb::hex(0xa89f96),
-        subtle: Rgb::hex(0x736a62),
-        accent: Rgb::hex(0xf97316),
-        on_accent: Rgb::hex(0x140900),
-        ok: Rgb::hex(0x4ade80),
-        warn: Rgb::hex(0xfbbf24),
+        bg: Rgb::hex(0x0d0e12),
+        panel: Rgb::hex(0x15171c),
+        surface: Rgb::hex(0x1b1d23),
+        hover: Rgb::hex(0x23262e),
+        line: Rgb::hex(0x23262e),
+        line_strong: Rgb::hex(0x2c303a),
+        fg: Rgb::hex(0xeceef3),
+        muted: Rgb::hex(0xa9afbd),
+        subtle: Rgb::hex(0x7b8190),
+        accent: Rgb::hex(0xff4fa3),
+        on_accent: Rgb::hex(0x14060d),
+        ok: Rgb::hex(0x7fd69a),
+        warn: Rgb::hex(0xffb84d),
         on_warn: Rgb::hex(0x1a1200),
-        danger: Rgb::hex(0xf87171),
+        danger: Rgb::hex(0xff5c6c),
     };
+
+    pub const POLKA: Self = Self::EMBER;
 
     const OBSIDIAN: Self = Self {
         bg: Rgb::hex(0x0c0c0c),

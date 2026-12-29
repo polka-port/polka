@@ -491,7 +491,7 @@ fn launch_and_setup_resolve_the_same_shader_pack() {
 }
 
 #[test]
-fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
+fn unsupported_profile_never_probes_or_requests_elevation() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut config = fixture(root);
@@ -509,7 +509,8 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
             assert_eq!(effective.launch.dlss_int8, "off");
         }
     }
-    for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+    assert!(configure_for_vendor(&mut config.clone(), Kind::Profile, Some(0x10de)).is_err());
+    for kind in [Kind::Play, Kind::Shaders] {
         let mut effective = config.clone();
         assert!(configure_for_vendor(&mut effective, kind, Some(0x10de)).unwrap());
         assert_eq!(effective, config);
@@ -526,9 +527,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     for name in [None, Some("GeForce RTX"), Some("AMD Radeon")] {
         assert!(nvprofile_probe(name, exe, root).is_none());
     }
-    let probe = nvprofile_probe(Some("nViDiA GeForce"), exe, root).unwrap();
-    assert_command(&probe, root, &["nvprofile"], Env::new());
-    assert_eq!(probe.get_envs().count(), 0);
+    assert!(nvprofile_probe(Some("nViDiA GeForce"), exe, root).is_none());
     assert!(nvprofile_probe(Some("NVIDIA"), &root.join("missing.exe"), root).is_none());
 }
 
@@ -536,14 +535,10 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET RR_PRESET
-    DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
+    DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_LETTERBOX NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
-    SECONDARY_MIP_BIAS ANISO_16 FULL_REFLECTIONS
-    KEPT_MIPS_MB DSTORAGE_CACHE_GB DISPLAY RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE FRAME_PACING UPSCALER
-    UPSCALER_SCALE SHARPENING SHARPENER RR RR_RAW FRAME_GENERATION FRAME_GENERATOR REFLEX
-    FRAME_WARP_MAX_DEG TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
-    HEAT_HAZE DRAW_SCALE CROWD_DENSITY TRAFFIC_DENSITY PANEL_SCALE PANEL_KEY COLOR_FILTER";
+    KEPT_MIPS_MB DSTORAGE_CACHE_GB DISPLAY";
 
 #[test]
 fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
@@ -555,6 +550,9 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 .copied()
                 .chain(SETTINGS.iter().filter_map(|def| def.env))
             {
+                child.env(key, "stale");
+            }
+            for key in SETTINGS.iter().filter_map(|def| settings::core_env(def.key)) {
                 child.env(key, "stale");
             }
             child.env("larp_hdr", "mixed case");
@@ -593,6 +591,14 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
+                // Both native and launcher spellings must be removed, even when a
+                // key was renamed or an old shell supplied the other spelling.
+                for key in SETTINGS.iter().filter_map(|def| def.env) {
+                    expected.insert(key.into(), None);
+                    if let Some(rest) = key.strip_prefix("DARNER_") {
+                        expected.insert(format!("LARP_{rest}"), None);
+                    }
+                }
                 expected.extend(
                     set.into_iter()
                         .map(|(key, value)| (key.to_owned(), Some(expand(root, value)))),

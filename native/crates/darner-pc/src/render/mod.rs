@@ -19,6 +19,9 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
 mod ahead;
+mod alternate;
+mod rest;
+pub(crate) use rest::tracks as rest_tracks;
 mod awake;
 mod beside;
 pub mod bindings;
@@ -65,6 +68,7 @@ mod given_back;
 pub(crate) mod files;
 mod files_card;
 mod files_tiles;
+mod ntc;
 pub mod frames;
 pub(crate) mod fsr;
 pub(crate) mod handles;
@@ -193,7 +197,12 @@ pub fn contact_sheet(path: &std::path::Path) {
 
 /// How many of the engine's pipelines are asked for and not made yet.
 pub fn pipelines_waiting() -> u64 {
-    hooks::pipelines_waiting()
+    pipeline_counts()[1]
+}
+
+/// Live pipelines and those being made, in the same reading.
+pub(crate) fn pipeline_counts() -> [u64; 2] {
+    hooks::pipeline_counts()
 }
 
 /// Whether pipelines nobody wants any more stay ([`pipelines::all_stay`]).

@@ -412,3 +412,83 @@ fn what_each_program_takes_without_the_frames_before() {
     println!("{said:?}");
     assert!(said.is_empty());
 }
+
+/// Compare the original and candidate compiled shaders on identical inputs.
+#[test]
+#[ignore = "requires DX12 and REF_BASE / REF_NEW folders with rr_*.dxil"]
+fn compare_raw_reflections() {
+    use passes::{Is, Pass};
+    let gpu = Gpu::get().expect("DX12 GPU");
+    let clock = Clock::new(&gpu, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let dev = &gpu.device;
+    let uint = DXGI_FORMAT_R32_UINT;
+    let rgb = DXGI_FORMAT_R11G11B10_FLOAT;
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let exp = filled(&gpu, [1, 1], DXGI_FORMAT_R32_FLOAT, 4, |_, _| one(1.0));
+    let pitch = SIZE[0] * 4;
+    let len = u64::from(pitch * SIZE[1]);
+    let rows = committed(dev, D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_FLAG_NONE);
+    for scene in 0..3 {
+        let seed = |x: u32, y: u32| hash(x ^ (y << 16));
+        let rays = filled(&gpu, SIZE, uint, 4, |x, y| {
+            let v = seed(x, y);
+            let missing = match scene {
+                0 => (x / 64 + y / 64) % 5 != 0,
+                1 => v % 4 == 0,
+                _ => false,
+            };
+            word(if missing { u32::MAX } else if v % 17 == 0 { 0xa0000000 } else { 0 })
+        });
+        let samples = filled(&gpu, SIZE, rgb, 4, |x, y| {
+            let v = seed(y, x);
+            let e = if v % 127 == 0 { 23 } else { 12 + v % 8 };
+            word((e << 6 | e << 17 | e << 27) | (v & 0x07c1_f83f))
+        });
+        let material = filled(&gpu, SIZE, rgba, 4, |x, y| {
+            word(if scene == 1 { seed(x / 8, y / 8) } else { 0x4080_0800 })
+        });
+        for name in ["rr_energy", "rr_own"] {
+            let energy = name == "rr_energy";
+            let mut passes = ["REF_BASE", "REF_NEW"].map(|key| {
+                let path = std::path::PathBuf::from(std::env::var_os(key).expect(key)).join(format!("{name}.dxil"));
+                let code = std::fs::read(path).unwrap();
+                if energy { Pass::with_buffers(dev, &code, 7, 4, 1, [1, 0]) }
+                else { Pass::new(dev, &code, 1, 2, 1) }.unwrap()
+            });
+            let outputs = [0, 1].map(|_| {
+                let t = generate::texture(dev, &generate::plain(SIZE, uint, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).unwrap();
+                gpu.write_buffer(&rows, 0, &vec![0x5a; len as usize]);
+                gpu.copy_rows(&t, &rows, uint, SIZE, pitch, true);
+                t
+            });
+            let mut times = [vec![], vec![]];
+            for n in 0..24 {
+                for i in [n % 2, 1 - n % 2] {
+                    let t = &outputs[i];
+                    let ms = clock.of(&gpu, |list| {
+                        passes::turn(list, t, Is::Home, Is::Written);
+                        let reads = [Some((&samples, rgb)), Some((&rays, uint)), Some((&material, rgba)), Some((&exp, DXGI_FORMAT_R32_FLOAT))];
+                        if energy {
+                            let one = 1f32.to_bits();
+                            let words = [one, one, 4f32.to_bits(), 0x1688, one, one, 1];
+                            passes[i].run_with(dev, list, &words, &reads, &[(t, uint)], &[0], SIZE.map(|v| v.div_ceil(16)));
+                        } else {
+                            passes[i].run(dev, list, &[if scene == 1 { 0 } else { 1 << 29 }], &reads[..2], &[(t, uint)], SIZE.map(|v| v.div_ceil(8)));
+                        }
+                        passes::turn(list, t, Is::Written, Is::Home);
+                    });
+                    if n >= 4 { times[i].push(ms); }
+                }
+            }
+            let [a, b] = outputs.map(|t| {
+                gpu.copy_rows(&t, &rows, uint, SIZE, pitch, false);
+                gpu.read_buffer(&rows, 0, len)
+            });
+            assert!(a.iter().any(|&v| v != 0x5a));
+            let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            println!("{name} scene {scene} {:?} ms, {diff} bytes differ", times.map(middle));
+            assert_eq!(diff, 0);
+        }
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}

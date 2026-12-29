@@ -27,6 +27,16 @@
   overflow: hidden;
   background: var(--bg);
 }
+/* The backdrop (world.ts): over the frame's ground, under everything on it. */
+#world {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  opacity: 0.34;
+  pointer-events: none;
+}
 .app-frame .titlebar {
   position: absolute;
   inset: 0 0 auto;
@@ -73,20 +83,24 @@
 }
 .brand .brand-mark {
   display: block;
-  width: 30px;
-  height: 30px;
-  aspect-ratio: 360 / 363;
+  width: 20px;
+  height: 32px;
+  aspect-ratio: 17 / 27;
   flex-shrink: 0;
   pointer-events: none;
   user-select: none;
 }
 .brand b {
   font:
-    italic 900 25px/1 Archivo,
+    900 30px/1 "Polka Display",
+    Archivo,
     system-ui;
-  font-stretch: 118%;
-  letter-spacing: -0.01em;
-  color: var(--fg);
+  letter-spacing: 0;
+  color: var(--accent);
+  background-image: linear-gradient(180deg, var(--accent) 18%, #a55cff 44%, #3f7dff 66%, #35e0a8 90%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
 }
 .nav {
   position: relative;
@@ -140,6 +154,15 @@
 }
 .nv[aria-selected='true'] {
   color: var(--accent-fg);
+}
+.benchmark-beta {
+  margin-inline-start: 6px;
+  padding: 2px 4px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font: 800 10px/1 var(--font-sans);
+  letter-spacing: 0.04em;
+  pointer-events: none;
 }
 .badge {
   position: absolute;
@@ -1860,4 +1883,101 @@
   .ul {
     transition: none;
   }
+}
+
+/* ---------------------------------------------------------------- Polka look (2026-12-27)
+ * Flat ground, one accent, square corners, dotted hairlines, small mono labels; the world in dots behind the page,
+ * strongest at the foot and gone under the header. */
+:root {
+  --radius-xs: 0px;
+  --radius-sm: 0px;
+  --radius-md: 0px;
+}
+#world {
+  opacity: 0.9;
+}
+#world[hidden] {
+  display: none;
+}
+.top {
+  border-bottom: 1px dotted var(--border-strong);
+}
+.app-frame .btn,
+.app-frame .seg-btn,
+.app-frame select,
+.app-frame input {
+  border-radius: 0;
+}
+.app-frame .btn:not(.primary) {
+  border: 1px dotted var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+#row-info,
+.side-card,
+.notice,
+.callout,
+.action-menu {
+  border-radius: 0;
+  background: color-mix(in srgb, var(--bg-elevated) 84%, transparent);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+.actionbar {
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  border-top: 1px dotted var(--border-strong);
+}
+.brand b {
+  font-size: 34px;
+  text-transform: lowercase;
+}
+
+
+/* Over the dot backdrop the words keep a dark edge, so they read on any dot. */
+#pane {
+  text-shadow:
+    0 0 3px var(--bg),
+    0 1px 2px var(--bg),
+    0 0 10px var(--bg);
+}
+#pane .btn,
+#pane button,
+#pane .side-card,
+#pane .notice {
+  text-shadow: none;
+}
+#pane .btn:not(.primary) {
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+}
+
+/* The Fluxer button: the slanted shape of Play as an outline, the tabs' lettering; it fills with the accent under the pointer. */
+.app-frame .btn.fluxer-btn {
+  height: 40px;
+  padding: 0 20px;
+  border: 2px solid var(--accent);
+  border-radius: 0;
+  background: transparent;
+  color: var(--accent);
+  transform: skewX(-12deg);
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+.app-frame .btn.fluxer-btn > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transform: skewX(12deg);
+  font:
+    italic 800 16px/1 Archivo,
+    var(--font-sans);
+  font-stretch: 112%;
+  letter-spacing: 0;
+  text-transform: uppercase;
+}
+.app-frame .btn.fluxer-btn:hover {
+  background: var(--accent);
+  color: var(--accent-fg, #14060d);
+  box-shadow: 5px 5px 0 color-mix(in srgb, var(--accent) 35%, transparent);
 }

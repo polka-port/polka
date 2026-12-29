@@ -628,8 +628,8 @@ mod tests {
 
     #[test]
     fn the_agility_version_is_the_one_the_runner_exports() {
-        let agility = include_str!("../../../../../apps/larp/src/agility.rs");
-        assert!(agility.contains(&format!("pub static D3D12SDKVersion: u32 = {AGILITY_SDK_VERSION};")));
+        let agility = include_str!("../../../../../native/crates/darner-pc/src/system/program.rs");
+        assert!(agility.contains(&format!("const D3D12_VERSION: u32 = {AGILITY_SDK_VERSION};")));
     }
 
     #[test]

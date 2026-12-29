@@ -3,18 +3,27 @@
 /// Red, green, blue.
 pub(super) type Colour = [u8; 3];
 
-pub(super) const GROUND: Colour = [0x0c, 0x0b, 0x0a];
-pub(super) const HEAD: Colour = [0x14, 0x12, 0x10];
-pub(super) const CHOSEN: Colour = [0x26, 0x22, 0x1f];
-pub(super) const LINE: Colour = [0x2a, 0x25, 0x22];
-pub(super) const EDGE: Colour = [0x43, 0x3b, 0x35];
-pub(super) const TEXT: Colour = [0xf5, 0xf2, 0xee];
-pub(super) const QUIET: Colour = [0xa8, 0x9f, 0x96];
-pub(super) const ACCENT: Colour = [0xf9, 0x73, 0x16];
-pub(super) const VALUE: Colour = [0xfd, 0xba, 0x74];
-pub(super) const GOOD: Colour = [0x4a, 0xde, 0x80];
-pub(super) const WARN: Colour = [0xfb, 0xbf, 0x24];
-pub(super) const BAD: Colour = [0xf8, 0x71, 0x71];
+pub(super) const GROUND: Colour = [0x0d, 0x0e, 0x12];
+pub(super) const HEAD: Colour = [0x15, 0x17, 0x1c];
+pub(super) const CHOSEN: Colour = [0x23, 0x26, 0x2e];
+pub(super) const LINE: Colour = [0x23, 0x26, 0x2e];
+pub(super) const EDGE: Colour = [0x2c, 0x30, 0x3a];
+pub(super) const TEXT: Colour = [0xec, 0xee, 0xf3];
+pub(super) const QUIET: Colour = [0xa9, 0xaf, 0xbd];
+pub(super) const ACCENT: Colour = [0xff, 0x4f, 0xa3];
+pub(super) const VALUE: Colour = [0xff, 0xa3, 0xd0];
+pub(super) const GOOD: Colour = [0x7f, 0xd6, 0x9a];
+pub(super) const WARN: Colour = [0xff, 0xb8, 0x4d];
+pub(super) const BAD: Colour = [0xff, 0x5c, 0x6c];
+
+/// Polka's run of colours, from pink over violet and blue to green (as on the launcher): the colour `t` of the way along (0 to 1).
+pub(super) fn run(t: f32) -> Colour {
+    const RUN: [(f32, Colour); 4] = [(0.0, ACCENT), (0.42, [0xa5, 0x5c, 0xff]), (0.78, [0x3f, 0x7d, 0xff]), (1.0, [0x35, 0xe0, 0xa8])];
+    let t = t.clamp(0.0, 1.0);
+    let i = RUN.iter().position(|&(stop, _)| t <= stop).unwrap_or(RUN.len() - 1).max(1);
+    let ((from, a), (to, b)) = (RUN[i - 1], RUN[i]);
+    std::array::from_fn(|c| (f32::from(a[c]) + (f32::from(b[c]) - f32::from(a[c])) * (t - from) / (to - from)).round() as u8)
+}
 
 /// Where words stand in the room they have.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +105,30 @@ impl Page {
 
     pub(super) fn words(&mut self, at: [f32; 2], size: [f32; 2], text: impl Into<String>, how: How) {
         self.marks.push(Mark::Words { at, size, text: text.into(), how });
+    }
+
+    /// Polka's run of colours along a strip: from `from` to `to` of the run (each 0 to 1).
+    pub(super) fn strip(&mut self, at: [f32; 2], size: [f32; 2], from: f32, to: f32) {
+        const STEPS: usize = 60;
+        let width = size[0] / STEPS as f32;
+        for n in 0..STEPS {
+            let t = from + (to - from) * n as f32 / (STEPS - 1) as f32;
+            // (A little over its neighbour, so that no gap shows between two.)
+            self.fill([at[0] + n as f32 * width, at[1]], [(width + 0.02).min(size[0] - n as f32 * width), size[1]], run(t));
+        }
+    }
+
+    /// Polka's mark, a P of nine dots, this wide.
+    pub(super) fn mark(&mut self, at: [f32; 2], width: f32) {
+        // (Each dot: where it is on a grid of 15 by 25, and how far down the run.)
+        const DOTS: [(f32, f32, f32); 9] = [
+            (2.5, 2.5, 0.0), (7.5, 2.5, 0.075), (12.5, 5.0, 0.275), (2.5, 7.5, 0.25), (12.5, 10.0, 0.525),
+            (2.5, 12.5, 0.5), (7.5, 12.5, 0.575), (2.5, 17.5, 0.75), (2.5, 22.5, 1.0),
+        ];
+        let unit = width / 15.0;
+        for (x, y, t) in DOTS {
+            self.fill([at[0] + (x - 2.0) * unit, at[1] + (y - 2.0) * unit], [4.0 * unit, 4.0 * unit], run(t));
+        }
     }
 
     /// A thin line across, `margin` from both sides.

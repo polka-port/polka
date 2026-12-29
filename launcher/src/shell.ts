@@ -1,3 +1,4 @@
+import { mountWorld } from './world'
 import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { parents } from './pages/settings/sections'
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
@@ -109,8 +110,8 @@ function scheduleSplashDismiss(): void {
     return
   }
   if (splashStartedAt === null) return
-  // Dissolve as soon as Dawn's 483ms animation completes (no extra hold).
-  const remaining = Math.max(0, 490 - (performance.now() - splashStartedAt))
+  // Dissolve once the nine dots have come together as the P (the last starts at 0.36 s and takes 1.2 s).
+  const remaining = Math.max(0, 1650 - (performance.now() - splashStartedAt))
   window.setTimeout(dismissSplashNow, remaining)
 }
 
@@ -412,17 +413,27 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   scheduleColorSave()
 }
 
-const primary: Tab[] = ['Settings', 'Saves', 'Mods', 'System']
+// Benchmark has its own place at the top, after System (where the platform can run one).
+function primaryTabs(): Tab[] {
+  return state.boot?.platform.actions.includes('benchmark')
+    ? ['Settings', 'Saves', 'Mods', 'System', 'Benchmark']
+    : ['Settings', 'Saves', 'Mods', 'System']
+}
+
+function primaryButton(id: Tab): string {
+  const badge = id === 'Benchmark' ? '<bdi class="benchmark-beta" lang="en" dir="ltr">BETA</bdi>'
+    : id === 'System' ? '<span class="badge" id="nav-badge-system" aria-hidden="true" hidden></span>'
+    : ''
+  return `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="pane"
+    aria-selected="${id === primaryTab()}">${tx(id)} ${badge}</button>`
+}
+
 const subTabs: Partial<Record<Tab, string[]>> = {
-  get System() {
-    return state.boot?.platform.actions.includes('benchmark')
-      ? ['Health', 'Runtimes', 'Benchmark', 'Logs']
-      : ['Health', 'Runtimes', 'Logs']
-  },
+  System: ['Health', 'Runtimes', 'Logs'],
 }
 
 function primaryTab(): Tab {
-  return state.tab === 'Logs' || state.tab === 'Benchmark' ? 'System' : state.tab === 'Play' ? 'Settings' : state.tab
+  return state.tab === 'Logs' ? 'System' : state.tab === 'Play' ? 'Settings' : state.tab
 }
 
 function sectionTabs(): string {
@@ -495,8 +506,8 @@ function updateHints(): void {
 
 export function navigate(event: KeyboardEvent): boolean {
   if (event.isComposing || event.altKey || state.editingProfile) return false
-  if (event.ctrlKey && /^[1-4]$/.test(event.key)) {
-    selectTab(primary[Number(event.key) - 1], true)
+  if (event.ctrlKey && /^[1-5]$/.test(event.key) && primaryTabs()[Number(event.key) - 1]) {
+    selectTab(primaryTabs()[Number(event.key) - 1], true)
   } else if (!event.ctrlKey && !event.metaKey && !event.shiftKey && /^[qe]$/i.test(event.key) &&
       !(event.target as Element).closest('input:not([type=range],[type=checkbox]), textarea, select, :is([contenteditable], :popover-open)')) {
     const items = [...document.querySelectorAll<HTMLButtonElement>('.tab-track [role=tab]')]
@@ -554,11 +565,28 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
     await stopped
     return
   }
-  if (state.editingProfile || isBusyProcess() || state.setupBusy || state.runtimeBusy ||
-      (kind !== 'play' && state.runtimeAuto?.active) || state.modsBusy || state.updateInstalling) return
-  if (state.boot?.platform?.importPath || (kind !== 'profile' && requiredSetupFailure())) return
+  // A click that cannot start anything says why: a button that does nothing looks broken.
+  const busy = state.editingProfile ? 'a profile is being edited'
+    : isBusyProcess() ? 'the game or another task is running'
+    : state.setupBusy ? 'the setup check is running'
+    : state.runtimeBusy || (kind !== 'play' && state.runtimeAuto?.active) ? 'runtimes are being installed'
+    : state.modsBusy ? 'mods are being changed'
+    : state.updateInstalling ? 'an update is being downloaded' : ''
+  if (busy) {
+    setNotice(t('Not started: {0}. Try again when it is done.', t(busy)), true)
+    el('notice')?.scrollIntoView({ block: 'nearest' })
+    return
+  }
+  const failure = kind !== 'profile' ? requiredSetupFailure() : undefined
+  if (state.boot?.platform?.importPath || failure) {
+    setNotice(t('Not started: setup is not finished. Open System → Health.'), true)
+    return
+  }
   if (kind === 'profile' && state.boot?.platform?.profile === false) return
-  if (!pathsReady(kind, state.pathStates)) return
+  if (!pathsReady(kind, state.pathStates)) {
+    setNotice(t('Not started: choose the game, Polka and data folders in Settings → Launcher first.'), true)
+    return
+  }
   if (kind === 'play') state.runtimeAuto?.beginPlay()
   state.starting = true
   updateChrome()
@@ -595,6 +623,7 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
     if (kind === 'shaders') setPlayWhenDone(false)
     state.telemetry.startedAt = null
     setNotice(error, true)
+    el('notice')?.scrollIntoView({ block: 'nearest' })
   } finally {
     state.starting = false
     updateChrome()
@@ -621,7 +650,7 @@ function normalizeTab(value: string): Tab {
     case 'Setup':
     case 'Runtimes': return 'System'
     case 'Console': return 'Logs'
-    case 'Benchmark': return subTabs.System?.includes(value) ? value : 'System'
+    case 'Benchmark': return primaryTabs().includes(value) ? value : 'System'
     case 'Play':
     case 'Settings':
     case 'Saves':
@@ -1018,7 +1047,7 @@ function mountShell(): void {
   listenForClose()
   window.addEventListener('resize', fitShell)
   void document.fonts.ready.then(fitShell)
-  const brandMark = `<img class="brand-mark" src="/brand/polka.png" width="30" height="30" alt="" aria-hidden="true" data-tauri-drag-region>`
+  const brandMark = `<img class="brand-mark" src="/brand/polka-mark-idle.svg" width="20" height="32" alt="Polka" data-tauri-drag-region>`
   closeDropdown(app)
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
@@ -1031,16 +1060,13 @@ function mountShell(): void {
       </div>
 
       <header class="top" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region>${brandMark}<b data-tauri-drag-region>Polka</b></div>
+        <div class="brand" data-tauri-drag-region>${brandMark}</div>
         <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
           <span class="slab"></span>
-          ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="pane"
-            aria-selected="${id === primaryTab()}">${tx(id)}
-            ${id === 'System' ? '<span class="badge" id="nav-badge-system" aria-hidden="true" hidden></span>' : ''}
-          </button>`).join('')}
+          ${primaryTabs().map(primaryButton).join('')}
         </nav>
         <div class="grow" data-tauri-drag-region></div>
-        <button type="button" class="btn" data-action="open-link" data-link="fluxer" title="fluxer.gg/9Ef1mNl0">Fluxer</button>
+        <button type="button" class="btn fluxer-btn" data-action="open-link" data-link="fluxer" title="fluxer.gg/9Ef1mNl0"><span>Fluxer<svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M3 9 9 3M4.2 3H9v4.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg></span></button>
       </header>
       <div id="section-tabs" class="tabs" hidden></div>
       <main class="canvas" id="canvas">
@@ -1070,6 +1096,8 @@ function mountShell(): void {
       </div>
     </aside>`
 
+  const frame = document.getElementById('app-frame')
+  if (frame) mountWorld(frame)
   if (state.coreMismatch) drawCoreMismatch()
   el<HTMLInputElement>('play-after')!.onchange = event => {
     setPlayWhenDone((event.target as HTMLInputElement).checked)

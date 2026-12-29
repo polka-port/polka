@@ -448,7 +448,7 @@ impl Runner {
                     bindings.display()
                 ));
             }
-            if nvidia {
+            if nvidia && crate::platform::DRIVER_PROFILE {
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
             }
         }

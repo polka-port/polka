@@ -50,7 +50,7 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 
 /// `<name>` beside the running executable when that folder already exists
 /// (a portable install keeps `data` and `cache` there), else
-/// `%LOCALAPPDATA%/darner/<name>` (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/Polka/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe().ok();
     if let Some(dir) = exe
@@ -60,7 +60,28 @@ fn default_dir(name: &str) -> Result<PathBuf> {
     {
         return Ok(dir);
     }
-    default_dir_from(name, |key| std::env::var_os(key))
+    let selected = default_dir_from(name, |key| std::env::var_os(key))?;
+    if name == "data" {
+        return existing_profile(selected);
+    }
+    Ok(selected)
+}
+
+/// A clean standalone install uses Polka. Do not strand an existing standalone
+/// player's saves. The launcher's explicit profile and portable installs take precedence.
+fn existing_profile(selected: PathBuf) -> Result<PathBuf> {
+    if !selected.try_exists()? && let Some(base) = selected.parent().and_then(Path::parent) {
+        let previous = base.join("darner").join("data");
+        if previous.try_exists()? && previous.is_dir() && std::fs::read_dir(&previous)?.next().transpose()?.is_some() {
+            return Ok(previous);
+        }
+    }
+    Ok(selected)
+}
+
+/// Per-user home for Polka tools when there is no explicit launcher home.
+pub fn local_home() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|p| PathBuf::from(p).join("Polka"))
 }
 
 fn default_dir_from(name: &str, var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
@@ -71,7 +92,7 @@ fn default_dir_from(name: &str, var: impl Fn(&str) -> Option<OsString>) -> Resul
         .map(PathBuf::from)
         .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .context("cannot determine a user directory; set DARNER_CACHE_DIR and DARNER_DATA_DIR")?;
-    Ok(base.join("darner").join(name))
+    Ok(base.join("Polka").join(name))
 }
 
 /// `<dir>/<name>` when it is an existing folder outside the source tree.
@@ -107,17 +128,17 @@ mod tests {
         ];
         assert_eq!(
             dir(&all).unwrap(),
-            Path::new("/local").join("darner").join("cache")
+            Path::new("/local").join("Polka").join("cache")
         );
         assert_eq!(
             dir(&all[..2]).unwrap(),
-            Path::new("/xdg").join("darner").join("cache")
+            Path::new("/xdg").join("Polka").join("cache")
         );
         assert_eq!(
             dir(&all[..1]).unwrap(),
             Path::new("/home/u")
                 .join(".cache")
-                .join("darner")
+                .join("Polka")
                 .join("cache")
         );
         assert_eq!(dir(&[]), None);
@@ -136,11 +157,27 @@ mod tests {
             .unwrap(),
             Path::new("/home/u")
                 .join(".cache")
-                .join("darner")
+                .join("Polka")
                 .join("cache")
         );
         assert_eq!(dir(&[("XDG_CACHE_HOME", "")]), None);
         assert_eq!(dir(&[("HOME", "")]), None);
+    }
+
+    #[test]
+    fn a_clean_install_never_creates_the_old_home_or_hides_an_existing_save() {
+        let dir = Scratch::new("polka-profile");
+        let selected = dir.0.join("Polka").join("data");
+        let legacy = dir.0.join("darner").join("data");
+        assert_eq!(existing_profile(selected.clone()).unwrap(), selected);
+        assert!(!legacy.parent().unwrap().exists());
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(existing_profile(selected.clone()).unwrap(), selected);
+        std::fs::write(legacy.join("previous.save"), b"keep").unwrap();
+        assert_eq!(existing_profile(selected.clone()).unwrap(), legacy);
+        std::fs::create_dir_all(&selected).unwrap();
+        assert_eq!(existing_profile(selected.clone()).unwrap(), selected);
+        assert_eq!(std::fs::read(legacy.join("previous.save")).unwrap(), b"keep");
     }
 
     #[test]

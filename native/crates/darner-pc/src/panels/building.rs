@@ -9,7 +9,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::f1::i18n;
-use super::page::{ACCENT, How, Page, QUIET, TEXT};
+use super::page::{How, Page, QUIET, TEXT};
 use super::waiting;
 
 /// How often it is looked how far it is.
@@ -75,18 +75,25 @@ impl Looks {
     }
 }
 
-const SIZE_OF: [f32; 2] = [30.0, 7.4];
+const SIZE_OF: [f32; 2] = [30.0, 8.6];
 
+/// Polka's own: the run of its colours along the top, its mark of nine dots, what happens in large letters, why, and how many are done.
 fn page(says: Says) -> Page {
     const MARGIN: f32 = 1.6;
-    const ROOM: f32 = SIZE_OF[0] - 2.0 * MARGIN;
+    /// The mark is this wide, and the words begin after it.
+    const MARK: f32 = 1.5;
+    const WORDS: f32 = MARGIN + MARK + 0.9;
+    const ROOM: f32 = SIZE_OF[0] - WORDS - MARGIN;
     let mut page = Page::wide(SIZE_OF[0]);
     page.more(SIZE_OF[1]);
-    page.covers = 1.0;
-    page.fill([0.0, 0.0], [0.3, SIZE_OF[1]], ACCENT);
-    page.words([MARGIN, 0.8], [ROOM, 1.8], i18n::text(if says.builds { "building.build" } else { "building.load" }), How::of(TEXT).em(1.25).bold());
-    page.words([MARGIN, 2.7], [ROOM, 2.7], i18n::text("building.why"), How::of(QUIET).em(0.92).wrap());
-    page.words([MARGIN, 5.5], [ROOM, 1.4], i18n::format("building.done", &[&says.done]), How::of(TEXT));
+    // (The game shows through a little.)
+    page.covers = 0.9;
+    page.strip([0.0, 0.0], [SIZE_OF[0], 0.22], 0.0, 1.0);
+    page.mark([MARGIN, 1.3], MARK);
+    page.words([WORDS, 1.0], [ROOM, 1.9], i18n::text(if says.builds { "building.build" } else { "building.load" }), How::of(TEXT).em(1.35).bold());
+    page.words([WORDS, 3.0], [ROOM, 2.7], i18n::text("building.why"), How::of(QUIET).em(0.92).wrap());
+    page.fill([WORDS, 6.0], [ROOM, 0.06], super::page::LINE);
+    page.words([WORDS, 6.4], [ROOM, 1.4], i18n::format("building.done", &[&says.done]), How::of(super::page::VALUE).bold());
     page
 }
 

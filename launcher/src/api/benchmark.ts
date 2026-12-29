@@ -52,9 +52,15 @@ export interface BenchmarkRequest {
   warmup: boolean
   uncapped: boolean
   variants: BenchmarkVariant[]
+  /** Settings every run of the series is given (a preset); what a variant names still wins. */
+  overrides: Record<string, string>
+  /** Windows' desktop is put at 3840×2160 for the series (DSR or VSR must be on) and put back after it. */
+  supersampled: boolean
 }
 
 export const benchmarkHistory = (cacheDir: string) => invoke<BenchmarkOverview>('benchmark_history', { cacheDir })
+/** A run's two pictures: VIrage's report page (PNG bytes) and its shareable sheet (SVG text). */
+export const benchmarkPictures = (id: string) => invoke<{ report: number[] | null; sheet: string | null }>('benchmark_pictures', { id })
 export const openBenchmarkRun = (id: string) => invoke<void>('open_benchmark_run', { id })
 export const deleteBenchmarkRun = (id: string) => invoke<void>('delete_benchmark_run', { id })
 export const startBenchmark = (config: Config, request: BenchmarkRequest) =>

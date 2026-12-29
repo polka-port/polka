@@ -33,6 +33,11 @@ pub(super) fn line() -> String {
     format!("{}, {} threads, {} MHz{memory}", fixed.processor, fixed.threads, fixed.megahertz)
 }
 
+/// The processor and the card by name, for the performance panel.
+pub(in crate::panels) fn names() -> (String, Option<String>) {
+    (fixed().processor.clone(), render::card_name().map(|name| format!("{}, {:.0} GB", card(&name), render::card_memory() as f64 / f64::from(1 << 30))))
+}
+
 /// A processor's name without the words that every one has.
 fn processor(name: &str) -> String {
     let mut name = name.to_ascii_uppercase();

@@ -53,6 +53,16 @@ fn the_reason_names_what_the_player_can_do() {
 }
 
 #[test]
+fn the_launcher_keeps_the_two_neural_packages_apart() {
+    let root = std::env::temp_dir().join("polka runtime");
+    let expected = root.join("dlss-nr-compat").join(LIBRARY);
+    assert_eq!(launcher_compat(Some(&root.join("DLSS")), None).next(), Some(expected.clone()));
+    assert_eq!(launcher_compat(None, Some(&root.join("bin"))).next(), Some(expected));
+    assert_eq!(launcher_compat(Some(&root.join("custom")), Some(&root.join("game"))).next(), None);
+    assert_eq!(launcher_compat(Some(Path::new("dlss")), None).next(), None);
+}
+
+#[test]
 fn only_the_file_of_the_right_size_counts_as_darner_s() {
     let at = std::env::temp_dir().join(format!("hustler-neural-{}", std::process::id()));
     std::fs::create_dir_all(&at).unwrap();

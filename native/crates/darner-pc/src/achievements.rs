@@ -1,8 +1,8 @@
 //! The game's achievements, kept on this PC.
 //!
 //! The engine counts how far each of them is and keeps that in a table; what it then sends to the console's online library arrives nowhere here. The
-//! one function that puts a new count into the table is looked at on its way in: the achievement's number and its percent. They are kept in the file
-//! Darner keeps them in, line by line the same, so a player has one list whichever of the two they play with.
+//! one function that puts a new count into the table is looked at on its way in: the achievement's number and its percent. Progress and pins live
+//! beside the player's settings. A previous Darner list supplies the first copy and is left untouched.
 //!
 //! `DARNER_ACHIEVEMENTS=0`: none of this. (List, file and rules from Darner, `darner-hle` `achievements.rs`, GPL-3.0-or-later.)
 use std::fmt::Write as _;
@@ -114,10 +114,62 @@ impl Progress {
     }
 }
 
-/// Where Darner has them.
+static FILE: OnceLock<PathBuf> = OnceLock::new();
+
 fn file() -> Option<PathBuf> {
+    FILE.get().cloned()
+}
+
+/// Read only, for earlier progress and the page's optional pictures.
+fn legacy() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").filter(|folder| !folder.is_empty())?;
     Some(PathBuf::from(local).join("darner").join("Achievements").join("progress.txt"))
+}
+
+/// Publish a complete copy only if the destination is still absent. Two starting games cannot replace each other's files.
+fn bring(old: &Path, new: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    if new.try_exists()? || !old.try_exists()? {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(old)?;
+    std::fs::create_dir_all(new.parent().ok_or(ErrorKind::InvalidInput)?)?;
+    let tmp = new.with_extension(format!("import-{}", std::process::id()));
+    let mut out = std::fs::File::create_new(&tmp)?;
+    let write = out.write_all(text.as_bytes()).and_then(|()| out.sync_all());
+    drop(out);
+    let result = write.and_then(|()| {
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        // SAFETY: both names live through the call. MoveFileW refuses an existing destination.
+        if unsafe { MoveFileW(wide(&tmp).as_ptr(), wide(new).as_ptr()) } != 0 {
+            tracing::info!("achievements: imported {} into {}", old.display(), new.display());
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
+    });
+    if let Err(e) = result {
+        std::fs::remove_file(&tmp).inspect_err(|why| tracing::warn!("achievements: cannot remove {} after {e}: {why}", tmp.display()))?;
+        if e.kind() != ErrorKind::AlreadyExists || !new.is_file() {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn prepare(data: &Path, old: Option<&Path>) -> Result<PathBuf, String> {
+    let file = data.join("Achievements").join("progress.txt");
+    if let Some(old) = old {
+        bring(old, &file).map_err(|e| format!("cannot import {} into {}: {e}", old.display(), file.display()))?;
+        let pins = "pinned-achievements.txt";
+        if let Err(e) = bring(&old.with_file_name(pins), &file.with_file_name(pins)) {
+            tracing::warn!("achievements: pins could not be imported into {}: {e}", file.with_file_name(pins).display());
+        }
+    }
+    Ok(file)
 }
 
 /// The value of `key` in one of the files of texts, which have one text a line.
@@ -251,13 +303,14 @@ fn heard(file: &Path, number: u32, percent: u32) {
 ///
 /// # Safety
 /// The program of this build ([`crate::title::BUILD`]) is mapped at `base` and nothing of it runs yet.
-pub(crate) unsafe fn install(base: usize) {
+pub(crate) unsafe fn install(base: usize, data: &Path) {
     if std::env::var("DARNER_ACHIEVEMENTS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
         return tracing::info!("achievements: none are kept (DARNER_ACHIEVEMENTS)");
     }
     let begin = || -> Result<PathBuf, String> {
-        let file = file().ok_or("there is no folder for them")?;
+        let file = prepare(data, legacy().as_deref())?;
         let progress = Progress::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        FILE.set(file.clone()).map_err(|_| "the achievements folder was set twice")?;
         let (say, says) = channel();
         let its = file.clone();
         let listen = move || says.iter().for_each(|(number, percent)| heard(&its, number, percent));
@@ -294,6 +347,55 @@ mod tests {
     }
 
     #[test]
+    fn fresh_profile_writes_progress_only_beside_the_save() {
+        let root = std::env::temp_dir().join(format!("polka-fresh-achievements-{}", std::process::id()));
+        let old = root.join("darner/Achievements/progress.txt");
+        let profile = root.join("Polka/data/7952987A");
+        let new = prepare(&profile, Some(&old)).unwrap();
+        let mut got = Progress::read(&new).unwrap();
+        assert!(got.apply(1, 100, 100));
+        got.write(&new).unwrap();
+        assert_eq!(new, profile.join("Achievements/progress.txt"));
+        assert_eq!(Progress::read(&new).unwrap().0[0].got, 100);
+        assert!(!root.join("darner").exists());
+        std::fs::remove_file(&new).unwrap();
+        for dir in [new.parent().unwrap(), &profile, profile.parent().unwrap(), root.join("Polka").as_path(), &root] {
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn progress_and_pins_move_once_without_replacing_either_list() {
+        let root = std::env::temp_dir().join(format!("polka-import-{}-{:?}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let data = root.join("profile");
+        let old = root.join("progress.txt");
+        let pins = "pinned-achievements.txt";
+        let new = prepare(&data, Some(&old)).unwrap();
+        assert!(!root.exists());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&old, "1 100 77\n").unwrap();
+        std::fs::write(root.join(pins), "7\n").unwrap();
+        assert_eq!(prepare(&data, Some(&old)).unwrap(), new);
+        assert_eq!(new, data.join("Achievements/progress.txt"));
+        assert_eq!(std::fs::read(&new).unwrap(), b"1 100 77\n");
+        assert_eq!(std::fs::read(new.with_file_name(pins)).unwrap(), b"7\n");
+        std::fs::write(&new, "2 100 88\n").unwrap();
+        std::fs::write(new.with_file_name(pins), "1\n").unwrap();
+        prepare(&data, Some(&old)).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"1 100 77\n");
+        assert_eq!(std::fs::read(root.join(pins)).unwrap(), b"7\n");
+        assert_eq!(std::fs::read(&new).unwrap(), b"2 100 88\n");
+        assert_eq!(std::fs::read(new.with_file_name(pins)).unwrap(), b"1\n");
+        for f in [&old, &new] {
+            std::fs::remove_file(f).unwrap();
+            std::fs::remove_file(f.with_file_name(pins)).unwrap();
+        }
+        std::fs::remove_dir(data.join("Achievements")).unwrap();
+        std::fs::remove_dir(data).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn it_is_written_and_read_again() {
         let folder = std::env::temp_dir().join(format!("hustler-achievements-{}", std::process::id()));
         let file = folder.join("Achievements").join("progress.txt");
@@ -318,7 +420,9 @@ mod tests {
                 assert!(text_in(all, key).is_some(), "{tag}: {key}");
             }
         }
-        assert!(std::ptr::eq(language("pt-BR"), TEXTS[7].1) && std::ptr::eq(language("xx"), TEXTS[0].1));
+        // Separate codegen units need not intern identical include_str! literals.
+        assert_eq!(language("pt-BR"), TEXTS[7].1);
+        assert_eq!(language("xx"), TEXTS[0].1);
         assert_eq!(text_in(r#"  "a": "x \"y\" \u00e9\\","#, "a").as_deref(), Some(r#"x "y" é\"#));
     }
 

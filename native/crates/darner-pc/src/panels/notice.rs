@@ -105,7 +105,7 @@ impl Notices {
         let scale = (0.64 * unit).max(11.0 / 13.5).min(picture[0] as f32 / 320.0);
         let pad = (13.0 * unit).round() as u32;
         let most = (picture[0].saturating_sub(2 * pad)) as f32 / scale;
-        let drawn = darner_overlay::Notice::Warning { headline, detail, keys }.draw(&darner_overlay::Theme::EMBER, scale, most);
+        let drawn = darner_overlay::Notice::Warning { headline, detail, keys }.draw(&darner_overlay::Theme::POLKA, scale, most);
         let texels = drawn.pixels.iter().zip(&drawn.alpha).map(|(&[r, g, b], &a)| u32::from(a) << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).collect();
         Some(super::Pane { at: [picture[0].saturating_sub(drawn.width) / 2, pad.min(picture[1].saturating_sub(drawn.height))], size: [drawn.width, drawn.height], texels })
     }

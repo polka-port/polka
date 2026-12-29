@@ -123,7 +123,7 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         if (walls && !Within(piece))
             return;
 #endif
-        kept = Kept(piece, tests, View(0xe8).xyz, View(0xdc).xyz, tests & 8, view, lens, sight, screen);
+        kept = Kept(piece, tests, View(0xe8).xyz, View(0xdc).xyz, tests & 8, view, lens, sight, screen, still);
     }
     uint counter = In(((more.x >> 20) & 1023) * (ud[1].y & 0x3ffffff), (ud[2].y >> 28) & 12);
     List(kept, counter, more.x & 0xfffff, (thing.w & 0xffff0000) | index);

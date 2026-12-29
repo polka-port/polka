@@ -27,7 +27,7 @@ const { renderChoices } = await import('../src/ui.ts')
 const { highlighted, matchesTerms, searchAliases, searchTerms } = await import('../src/pages/settings/search.ts')
 const rust = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 const bindings = rust('../src-tauri/src/bindings.rs')
-const title = rust('../../crates/larp-game/src/settings.rs')
+const title = rust('../../native/crates/darner-game/src/settings.rs')
 const singles = JSON.parse(bindings.match(/const SINGLE_KEY_ACTIONS:[^=]+= &(\[[^;]+\]);/)[1].replace(/,\s*\]/, ']'))
 const regular = [...title.matchAll(/key: "([^"]+)"[\s\S]*?target: ([^,\n]+)[\s\S]*?when: When::(\w+)/g)]
 const raw = [...title.matchAll(/untested\("([^"]+)".*When::(\w+)/g)]
@@ -184,7 +184,7 @@ test('Controller buttons has the actions in the groups and order of F10, then th
   const sections = settingsSections(definitions)
   assert.deepEqual(sections.find(s => s.id === 'buttons').keys, controllerGroups.flatMap(g => g.keys))
   assert.equal(sections.find(s => s.id === 'controls').keys[sections.find(s => s.id === 'controls').keys.indexOf('dsInput') - 1], 'buttons')
-  const catalog = rust('../../crates/larp-hle/src/settings/menu/catalog.rs')
+  const catalog = rust('../../native/crates/darner-pc/src/panels/f1/polka/catalog.rs')
   // F10's Controller tab: its actions by number, the note of one group, the Edge's options.
   const buttons = [...catalog.split('const BUTTONS: &[Group] = &[')[1].split('\n];')[0]
     .matchAll(/group\("([^"]+)", &\[([^\]]+)\]\)|Group \{\s*title: "([^"]+)",\s*note: Some\((\w+)\),\s*major: false,\s*items: &\[([^\]]+)\],?\s*\}/g)]

@@ -14,7 +14,7 @@ function load(file, bindings, result) {
 
 function fixture(overrides = {}) {
   const calls = []
-  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '0.7.3', runs: [] }
+  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '1.0.0', runs: [] }
   const options = modules.find(module => module.fileName === 'render.ts').statements
     .find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'resolutionOptions')
   const resolutionOptions = runInNewContext(launcherScript(options.getText() + '\n;resolutionOptions'), {
@@ -23,7 +23,7 @@ function fixture(overrides = {}) {
   const api = load('pages/benchmark.ts', {
     resolutionOptions,
     esc: String, t: String, tx: String, formatChoiceLabel: String, getLanguage: () => 'en',
-    isBusyProcess: () => false, shadersReady: () => true, icons: {}, virageIcon: '',
+    isBusyProcess: () => false, isNvidiaGpu: () => true, shadersReady: () => true, icons: {}, virageIcon: '',
     config: { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x' } },
     values: {}, confirmAction: async () => true,
     openBenchmarkRun: async id => calls.push(['open', id]),
@@ -46,9 +46,13 @@ test('Benchmark variants show all output groups and keep the selected size', () 
   assert.match(select, /value="2160x1440" selected/)
 })
 
-test('Benchmark explains the initial download and distinguishes it from running and stopping', () => {
+test('Benchmark explains the bundled runner and save protection before starting', () => {
   const { page, renderBenchmark } = fixture()
-  assert.match(renderBenchmark(), /First run downloads VIrage/)
+  assert.match(renderBenchmark(), /VIrage is included with Polka/)
+  assert.match(renderBenchmark(), /backs up existing saves once per series/)
+  page.pending = true
+  assert.doesNotMatch(renderBenchmark(), /Downloading VIrage/)
+  page.pending = false
   Object.assign(page.history, { active: true, downloading: true })
   assert.match(renderBenchmark(), /Downloading VIrage…/)
   assert.doesNotMatch(renderBenchmark(), /First run downloads/)

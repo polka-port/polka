@@ -31,8 +31,35 @@ impl Is {
 
 /// All of a texture goes from one to the other.
 pub(super) fn turn(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, from: Is, to: Is) {
+    send(list, &[transition(texture, from, to)]);
+}
+
+/// Adjacent transitions on distinct resources only. No work, aliasing or dependent
+/// transitions between entries. Keep every texture, access mask and sync scope.
+pub(super) fn turn_many<'a>(list: &ID3D12GraphicsCommandList7, textures: impl Iterator<Item = &'a ID3D12Resource>, from: Is, to: Is) {
+    static GROUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*GROUP.get_or_init(|| std::env::var("POLKA_GROUP_BARRIERS").is_ok_and(|v| v == "1")) {
+        textures.for_each(|t| turn(list, t, from, to));
+        return;
+    }
+    let mut batch: [D3D12_TEXTURE_BARRIER; 8] = std::array::from_fn(|_| Default::default());
+    let mut used = 0;
+    for texture in textures {
+        batch[used] = transition(texture, from, to);
+        used += 1;
+        if used == batch.len() {
+            send(list, &batch);
+            used = 0;
+        }
+    }
+    if used > 0 {
+        send(list, &batch[..used]);
+    }
+}
+
+fn transition(texture: &ID3D12Resource, from: Is, to: Is) -> D3D12_TEXTURE_BARRIER {
     let ((sync, access, layout), after) = (from.uses(), to.uses());
-    let barrier = D3D12_TEXTURE_BARRIER {
+    D3D12_TEXTURE_BARRIER {
         SyncBefore: sync,
         SyncAfter: after.0,
         AccessBefore: access,
@@ -43,8 +70,15 @@ pub(super) fn turn(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, 
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
         Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    }
+}
+
+fn send(list: &ID3D12GraphicsCommandList7, barriers: &[D3D12_TEXTURE_BARRIER]) {
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
     };
-    let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier } };
     // SAFETY: an open list of ours; everything named is there for the call.
     unsafe { list.Barrier(&[group]) };
 }
@@ -102,6 +136,8 @@ pub(super) struct Pass {
     pipeline: ID3D12PipelineState,
     /// Nothing for one without textures.
     heap: Option<ID3D12DescriptorHeap>,
+    cpu_start: usize,
+    gpu_start: u64,
     step: u32,
     reads: u32,
     writes: u32,
@@ -190,10 +226,17 @@ impl Pass {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             };
+            let pipeline = pipeline.map_err(err("a program of ours"))?;
+            let heap: Option<ID3D12DescriptorHeap> = if reads + writes == 0 { None } else {
+                Some(device.CreateDescriptorHeap(&heap).map_err(err("the views for a program of ours"))?)
+            };
+            // Pass owns this heap for its entire lifetime. Only the ring offset changes.
             Ok(Pass {
                 signature,
-                pipeline: pipeline.map_err(err("a program of ours"))?,
-                heap: if reads + writes == 0 { None } else { Some(device.CreateDescriptorHeap(&heap).map_err(err("the views for a program of ours"))?) },
+                pipeline,
+                cpu_start: heap.as_ref().map_or(0, |h| h.GetCPUDescriptorHandleForHeapStart().ptr),
+                gpu_start: heap.as_ref().map_or(0, |h| h.GetGPUDescriptorHandleForHeapStart().ptr),
+                heap,
                 step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 reads,
                 writes,
@@ -206,30 +249,30 @@ impl Pass {
     /// Runs it. One that is not there reads as nought. The textures are at [`Is::Read`] (or home) and [`Is::Written`], and stay until the card is
     /// through with the list.
     pub(super) fn run(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, constants: &[u32], reads: &[Option<Seen>], writes: &[Seen], groups: [u32; 2]) {
-        let writes: Vec<_> = writes.iter().map(|&(texture, format)| (Some(texture), format)).collect();
-        self.run_all(device, list, constants, reads, &writes, &[], groups);
+        let writes = writes.iter().map(|&(texture, format)| (Some(texture), format));
+        self.run_all(device, list, constants, reads, writes, &[], groups);
     }
 
     /// The same for a program some of whose textures to write may not be there: what goes to those is lost.
     pub(super) fn run_some(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, constants: &[u32], reads: &[Option<Seen>], writes: &[(Option<&ID3D12Resource>, DXGI_FORMAT)], groups: [u32; 2]) {
-        self.run_all(device, list, constants, reads, writes, &[], groups);
+        self.run_all(device, list, constants, reads, writes.iter().copied(), &[], groups);
     }
 
     /// The same with the card's addresses of its buffers, those it reads first. (0: one it does not touch this time.)
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_with(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, constants: &[u32], reads: &[Option<Seen>], writes: &[Seen], buffers: &[u64], groups: [u32; 2]) {
-        let writes: Vec<_> = writes.iter().map(|&(texture, format)| (Some(texture), format)).collect();
-        self.run_all(device, list, constants, reads, &writes, buffers, groups);
+        let writes = writes.iter().map(|&(texture, format)| (Some(texture), format));
+        self.run_all(device, list, constants, reads, writes, buffers, groups);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_all(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, constants: &[u32], reads: &[Option<Seen>], writes: &[(Option<&ID3D12Resource>, DXGI_FORMAT)], buffers: &[u64], groups: [u32; 2]) {
+    fn run_all<'a>(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, constants: &[u32], reads: &[Option<Seen>], writes: impl ExactSizeIterator<Item = (Option<&'a ID3D12Resource>, DXGI_FORMAT)>, buffers: &[u64], groups: [u32; 2]) {
         assert!(reads.len() == self.reads as usize && writes.len() == self.writes as usize && buffers.len() as u32 == self.buffers.iter().sum::<u32>());
         let first = self.next * (self.reads + self.writes);
         self.next = (self.next + 1) % RUNS;
         // SAFETY: views inside our heap of textures that are there; an open list.
         unsafe {
-            let start = self.heap.as_ref().map_or(0, |h| h.GetCPUDescriptorHandleForHeapStart().ptr);
+            let start = self.cpu_start;
             let at = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (first as usize + n) * self.step as usize };
             for (n, read) in reads.iter().enumerate() {
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -240,7 +283,7 @@ impl Pass {
                 };
                 device.CreateShaderResourceView(read.map(|r| r.0), Some(&desc), at(n));
             }
-            for (n, write) in writes.iter().enumerate() {
+            for (n, write) in writes.enumerate() {
                 let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: write.1, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
                 device.CreateUnorderedAccessView(write.0, None::<&ID3D12Resource>, Some(&desc), at(reads.len() + n));
             }
@@ -250,8 +293,8 @@ impl Pass {
             list.SetComputeRootSignature(&self.signature);
             list.SetPipelineState(&self.pipeline);
             list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-            if let Some(heap) = &self.heap {
-                let table = heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(first) * u64::from(self.step);
+            if self.heap.is_some() {
+                let table = self.gpu_start + u64::from(first) * u64::from(self.step);
                 list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table });
             }
             for (n, &at) in (0..).zip(buffers) {

@@ -276,6 +276,8 @@ pub(super) struct Diagnostics {
     /// The waits for the graphics card, by their numbers, that the log last
     /// had as unfinished after most of the title's 30 seconds, and when.
     card_waits: Vec<(u64, Instant)>,
+    // Kept separately from a 32-bit guest allocation failure or an exhausted Windows commit limit.
+    pub(super) low_commit: Option<Instant>,
     /// When the runtime last found no room for 32-bit title memory.
     pub(super) low_memory: Option<Instant>,
     /// When the latest fault in `fault` was reported.
@@ -460,6 +462,14 @@ impl Diagnostics {
             if low_memory_refused(trace) {
                 self.low_memory = Some(Instant::now());
             }
+        }
+        // A memory sample can arrive after the fault and before the process exits.
+        if let Some(body) = trace.strip_prefix("info darner_pc::system::scarce: system: the pc is ")
+            && let Some((_, sample)) = body.rsplit_once('(')
+            && let Some((_, commit)) = sample.strip_suffix(" mib more could be promised)").and_then(|s| s.split_once(" mib free, "))
+            && let Ok(mib) = commit.parse::<u64>()
+        {
+            self.low_commit = (mib < 1024).then(Instant::now);
         }
         self.observe_card_wait(trace);
         // Older runtimes wrap a failed offline host in this generic error.

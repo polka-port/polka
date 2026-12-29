@@ -45,7 +45,28 @@ fn trace(frames: &[f32], width: f32) -> (Vec<f32>, f32) {
         }
         samples.truncate(buckets);
     }
-    (samples, threshold)
+    (calm(&samples, threshold), threshold)
+}
+
+/// Ordinary frames drawn as their neighbourhood's weighted mean, so that a step from 19 to 24 ms is a slope and no saw. A hitch (over the
+/// threshold) stays as it is and is no part of anybody's mean.
+fn calm(samples: &[f32], threshold: f32) -> Vec<f32> {
+    const WEIGHTS: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0];
+    let reach = WEIGHTS.len() / 2;
+    (0..samples.len()).map(|i| {
+        if samples[i] > threshold {
+            return samples[i];
+        }
+        let (mut sum, mut weight) = (0.0, 0.0);
+        for (k, w) in WEIGHTS.into_iter().enumerate() {
+            let Some(&v) = (i + k).checked_sub(reach).and_then(|j| samples.get(j)) else { continue };
+            if v <= threshold {
+                sum += v * w;
+                weight += w;
+            }
+        }
+        sum / weight
+    }).collect()
 }
 
 struct Spike {
@@ -112,7 +133,10 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
     let (samples, threshold) = trace(&view.frames_ms, plot.width);
     let longest = samples.iter().copied().fold(0.0, f32::max);
     // Keep ordinary frames readable even when a loading stall hits the ceiling.
-    let top = (f64::from(longest) * 1.1).clamp(46.0, 100.0);
+    // (And twice the ordinary frame at the least: what moves a few milliseconds stays in the middle and small.)
+    let ordinary = samples.iter().copied().filter(|&v| v <= threshold).fold(0.0, f32::max);
+    // (The plot is 100 ms tall at the least: one frame of 40 ms among frames of 15 is a bump of that size, not a needle to the top.)
+    let top = (f64::from(longest) * 1.1).max(f64::from(ordinary) * 2.0).clamp(100.0, 250.0);
     let y = |v: f32| (plot.bottom() - (f64::from(v) / top) as f32 * plot.height).clamp(plot.y, plot.bottom());
     if view.full.is_some() {
         let mut previous = plot.bottom() - 11.0;
@@ -171,7 +195,7 @@ mod tests {
     fn spikes_contrast_with_preset_and_custom_accents() {
         for preset in ["ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink"] {
             let t = Theme::parse(preset);
-            let expected = if matches!(preset, "vice" | "ink") { t.warn } else { t.danger };
+            let expected = if matches!(preset, "ember" | "vice" | "ink") { t.warn } else { t.danger };
             assert_eq!(spike_color(&t), expected, "{preset}");
         }
         let custom = Theme::parse("ocean;danger=#18e0cf;warn=#18e0d0");

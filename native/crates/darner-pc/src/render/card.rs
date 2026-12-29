@@ -98,6 +98,11 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, super::limit::of(room)])
 }
 
+/// Streaming and the player's lighting effects follow the real budget in six GiB mode.
+pub(super) fn for_detail() -> Option<[u64; 2]> {
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, super::limit::for_detail(room)])
+}
+
 /// The PC's memory that the card shares with it: what this process has there, and may have.
 pub(super) fn memory_shared() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
@@ -113,11 +118,28 @@ const SHORT: u64 = 768 << 20;
 /// It is short until so much more is free: it would be so and not so by turns else, and what goes back each time is made again.
 const AGAIN: u64 = 512 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+static DETAIL_SHORT: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn detail_short() -> bool {
+    DETAIL_SHORT.load(Relaxed)
+}
+/// With less than this it is nearly used up. (From Tequila's native `render/card.rs`, GPL-3.0-or-later.)
+const TIGHT: u64 = 256 << 20;
+static IS_TIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Whether it is nearly used up: then what may be wanted again goes as well.
+pub(super) fn tight() -> bool {
+    IS_TIGHT.load(Relaxed)
+}
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    let now = memory_used();
+    let local = memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| (used, super::limit::both(room)));
+    let now = local.map(|(used, [room, _])| [used, room]);
+    let detail = local.map(|(used, [_, room])| [used, room]);
     IS_SHORT.store(now.is_some_and(|now| runs_short(now, short())), Relaxed);
+    DETAIL_SHORT.store(detail.is_some_and(|d| runs_short(d, detail_short())), Relaxed);
+    IS_TIGHT.store(now.is_some_and(|[used, room]| used + TIGHT > room), Relaxed);
     if now.is_some_and(|[used, _]| used >= IN_PLAY) {
         static ONCE: Once = Once::new();
         ONCE.call_once(reserve);
@@ -174,7 +196,20 @@ pub(super) fn is_done_with(since: Instant) -> bool {
 pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
     let how = if above { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
     // SAFETY: a live heap; both lists live for the call. (If it fails the heap counts as others do.)
-    let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
+    let result = unsafe {
+        device.cast::<ID3D12Device1>().and_then(|d| {
+            let pageable = Some(heap.cast::<ID3D12Pageable>()?);
+            d.SetResidencyPriority(1, &pageable, &how)
+        })
+    };
+    if let Err(e) = result {
+        static HIGH: AtomicBool = AtomicBool::new(false);
+        static MAXIMUM: AtomicBool = AtomicBool::new(false);
+        let (seen, priority) = if above { (&MAXIMUM, "maximum") } else { (&HIGH, "high") };
+        if !seen.swap(true, Relaxed) {
+            tracing::warn!(error = %e, "PC renderer: could not set {priority} residency priority for a heap, keeping the default (reported once)");
+        }
+    }
 }
 
 /// The bytes in the card's memory, how many there is room for, and how many lie beside it: ordinary memory the card reads, slowly. Some are there on

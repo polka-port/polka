@@ -122,7 +122,7 @@ pub(super) fn render(p: &Preset) -> String {
     out.push_str(&format!("; name: {name}\n"));
     out.push_str(&format!("; author: {}\n", if author.is_empty() { "-" } else { &author }));
     out.push_str(&format!("; darner: {darner}\n"));
-    out.push_str("; To use it: put this file into the keybinds folder in your Darner folder, then\n");
+    out.push_str("; To use it: put this file into the keybinds folder in your Polka folder, then\n");
     out.push_str("; F1 > Controls > Key bindings > Keybind presets, pick it and load it.\n\n");
     out.push_str(&format!("[{PRESET_SECTION}]\nformat = {FORMAT}\nversion = {VERSION}\nname = {name}\nauthor = {author}\ndarner = {darner}\n\n"));
     out.push_str(&format!("[{BINDINGS_SECTION}]\nprofile = {}\n", p.profile.as_str()));

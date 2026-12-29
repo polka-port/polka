@@ -37,7 +37,7 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
 }
 
 pub(crate) fn nvprofile_probe(gpu: Option<&str>, exe: &Path, root: &Path) -> Option<Command> {
-    if !gpu.is_some_and(|name| name.to_ascii_lowercase().contains("nvidia")) || !exe.is_file() {
+    if !crate::platform::DRIVER_PROFILE || !gpu.is_some_and(|name| name.to_ascii_lowercase().contains("nvidia")) || !exe.is_file() {
         return None;
     }
     let mut probe = command(exe);

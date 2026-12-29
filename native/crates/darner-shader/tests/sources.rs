@@ -178,7 +178,6 @@ fn core_reaches_scoped_only_at_known_sites() {
                 || trimmed.contains("self.perm_constant(")
                 || trimmed.contains("self.perm_dynamic(")
                 || trimmed.contains(".pair_lanes(")
-                || trimmed.contains("dx_code(")
                 || trimmed.contains("mod plan;")
                 || trimmed.contains("plan::")
             {
@@ -281,7 +280,7 @@ fn core_reaches_scoped_only_at_known_sites() {
     );
     assert_eq!(
         extract_exports("emit/bitcode/pairs.rs"),
-        vec!["fn dx_code", "fn pair_lanes"]
+        vec!["fn pair_lanes"]
     );
     assert_eq!(
         extract_exports("emit/intersect.rs"),

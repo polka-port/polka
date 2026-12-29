@@ -481,8 +481,45 @@ pub(super) enum OptProfile {
 
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 
+// A pack maker may time one form on a collection of programs. Keeping it
+// here means each program's digest sees the same choice as its converter.
+static TRIAL_PROFILE: std::sync::OnceLock<OptProfile> = std::sync::OnceLock::new();
+
+const TRIALS: &[(&str, OptProfile)] = &[
+    ("auto", OptProfile::Auto),
+    ("standard", OptProfile::Standard),
+    ("balanced", OptProfile::Balanced),
+    ("wide", OptProfile::WideLoads),
+    ("no-fixed", OptProfile::NoFixed),
+    ("no-hoist", OptProfile::NoHoist),
+    ("no-hoist-wide", OptProfile::NoHoistWide),
+    ("loop-wide", OptProfile::LoopOnlyDescWide),
+    ("remat", OptProfile::RematOnly),
+    ("balanced-remat", OptProfile::BalancedRemat),
+    ("balanced-wide", OptProfile::BalancedRematWide),
+    ("balanced-sink", OptProfile::BalancedSinkRemat),
+    ("local", OptProfile::AggressiveRemat),
+    ("local-sink", OptProfile::AggressiveSinkRemat),
+    ("local-wide", OptProfile::AggressiveSinkRematWide),
+];
+
+fn trial(name: &str) -> Result<OptProfile, String> {
+    TRIALS.iter().find(|e| e.0 == name).map(|e| e.1).ok_or_else(|| {
+        let names = TRIALS.iter().map(|e| e.0).collect::<Vec<_>>().join(", ");
+        format!("unknown trial profile {name:?}, choose one of {names}")
+    })
+}
+
+/// Select one shader clean-up profile before starting the pack workers.
+pub fn trial_profile(name: &str) -> Result<(), String> {
+    TRIAL_PROFILE.set(trial(name)?).map_err(|_| "provide only one trial profile".to_owned())
+}
+
 /// The form `h` gets ([`PROFILES`]; `POLKA_PROFILES=0`: `Auto` for all).
 fn profile_of(h: u64) -> OptProfile {
+    if let Some(&selected) = TRIAL_PROFILE.get() {
+        return selected;
+    }
     PROFILES.iter().find(|e| e.0 == h && super::polka::PROFILES.on()).map_or(OptProfile::Auto, |e| e.1)
 }
 
@@ -1132,6 +1169,18 @@ mod tests {
         }
         assert_eq!(LOCAL_WAVE_BODY.len(), 3);
         assert_eq!(lowering_of(0x0a5e_cfee_6b79_e13c).local_wave_body, None);
+    }
+
+    #[test]
+    fn trial_profile_names_are_distinct_directory_suffixes() {
+        for (i, &(name, form)) in TRIALS.iter().enumerate() {
+            assert!(!name.is_empty() && name.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'));
+            assert_eq!(trial(name), Ok(form));
+            assert!(TRIALS[..i].iter().all(|e| e.0 != name && e.1 != form));
+        }
+        for name in ["", "../auto", "other", "auto ", "Auto"] {
+            assert!(trial(name).is_err());
+        }
     }
 
     /// The lean clean-up's form comes by the program's hash, and all others have it chosen by what lives in them.

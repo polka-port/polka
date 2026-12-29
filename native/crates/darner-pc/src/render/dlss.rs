@@ -16,7 +16,7 @@ use windows::core::Interface;
 use crate::d3d::err;
 
 use super::fsr;
-use super::passes::{Is, turn};
+use super::passes::{Is, turn, turn_many};
 use super::recorder::Recorder;
 use super::rr;
 use super::sharpen;
@@ -249,6 +249,8 @@ const AUTO_EXPOSURE: u32 = 1 << 5;
 struct Feature {
     handle: usize,
     params: usize,
+    /// Fence of an independent creation list, if made ahead.
+    ahead: Option<ID3D12Fence>,
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
@@ -310,7 +312,7 @@ static EARLY: rr::Addition = rr::Addition::new("POLKA_DLSS_EARLY");
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
 /// Features nobody records with any more, which lists on their way may still use.
-static LEFT: Mutex<Vec<(Instant, usize, usize)>> = Mutex::new(Vec::new());
+static LEFT: Mutex<Vec<(Instant, Feature)>> = Mutex::new(Vec::new());
 /// The same of AMD's contexts.
 static LEFT_FSR: Mutex<Vec<(Instant, fsr::Context)>> = Mutex::new(Vec::new());
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -320,28 +322,55 @@ pub(super) fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static,
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The card is through with everything recorded so long ago.
-const GONE: Duration = Duration::from_secs(5);
-
 fn leave(feature: Option<Feature>) {
     if let Some(f) = feature {
-        held(&LEFT).push((Instant::now(), f.handle, f.params));
+        held(&LEFT).push((Instant::now(), f));
     }
 }
 
-/// Lets go of features left long ago. The library is ours meanwhile.
-fn sweep(ngx: &Ngx) {
-    held(&LEFT).retain(|&(since, handle, params)| {
-        let stays = since.elapsed() < GONE;
-        if !stays {
-            // SAFETY: made by the library for us; the card is long through with what used them.
-            unsafe {
-                (ngx.release)(handle as *mut c_void);
-                (ngx.destroy)(params as *mut Params);
-            }
-        }
-        stays
+/// Retire only things given up before the last safe time. An independent
+/// creation list may still have its own fence to pass.
+fn finished<T>(all: &mut Vec<(Instant, T)>, before: Instant, ready: impl Fn(&T) -> bool) -> Vec<T> {
+    all.extract_if(.., |(when, value)| *when <= before && ready(value)).map(|(_, v)| v).collect()
+}
+
+/// Both queues are drained even after switching away from one upscaler.
+/// The renderer has finished all lists begun at or before `before`.
+pub(super) fn retire(before: Instant) {
+    let old = finished(&mut held(&LEFT_FSR), before, |_| true);
+    if !old.is_empty() {
+        tracing::info!("FSR: releasing {} retired contexts", old.len());
+        drop(old);
+    }
+    let Some(ngx) = NGX.get() else { return };
+    let old = finished(&mut held(&LEFT), before, |f| {
+        // SAFETY: a live fence of the separate prewarming list. Only one is signaled.
+        f.ahead.as_ref().is_none_or(|fence| unsafe { fence.GetCompletedValue() } == 1)
     });
+    if old.is_empty() {
+        return;
+    }
+    tracing::info!("DLSS: releasing {} retired features", old.len());
+    let _one = held(&ONE);
+    for f in old {
+        // SAFETY: made by the library, detached from the context, and through on the card.
+        let (released, destroyed) = unsafe { ((ngx.release)(f.handle as *mut c_void), (ngx.destroy)(f.params as *mut Params)) };
+        if !well(released) || !well(destroyed) {
+            tracing::warn!("DLSS: releasing a retired feature returned {released:#x}, destroying its parameters returned {destroyed:#x}");
+        }
+    }
+}
+
+#[test]
+fn retired_features_need_completed_lists_and_their_own_creation_fence() {
+    let start = Instant::now();
+    let end = start + Duration::from_secs(1);
+    let mut old = vec![(start, 1), (start, 2), (end, 3)];
+    assert_eq!(finished(&mut old, start, |&id| id != 1), [2]);
+    assert!(finished(&mut old, start, |_| false).is_empty());
+    assert_eq!(finished(&mut old, start, |_| true), [1]);
+    assert_eq!(finished(&mut old, end, |_| true), [3]);
+    assert!(finished(&mut old, end, |_| true).is_empty());
 }
 
 /// # Safety
@@ -363,7 +392,6 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         let mut asked = Asked { flags: field(desc, 0x10), most: [field(desc, 0x14), field(desc, 0x18)], ..Asked::default() };
         // (The engine begins anew with every reset, which is when another upscaler counts.)
         if upscaler::who() == Who::Fsr {
-            held(&LEFT_FSR).retain(|(since, _)| since.elapsed() < GONE);
             let device = super::card::get().map(|card| card.device.clone());
             match device.ok_or("there is no card".to_owned()).and_then(|device| fsr::Context::new(&device, desc)) {
                 Ok(context) => asked.fsr = Some(context),
@@ -413,6 +441,9 @@ fn ahead(flags: u32, most: [u32; 2], output: [u32; 2]) -> Option<mpsc::Receiver<
         };
         match ran {
             Ok(through) => {
+                if let Ok(f) = &mut made {
+                    f.ahead = Some(through.fence.clone());
+                }
                 super::neural::is_ahead(neural);
                 gives(made);
                 if let Err(why) = through.wait() {
@@ -612,7 +643,7 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
     }
     crate::engine::rt_light::rendered(render);
     tracing::info!("{}: made for {render:?} to {output:?}, model {}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, letter(model), MADE.fetch_add(1, Relaxed) + 1);
-    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model })
+    Ok(Feature { handle: handle as usize, params: params as usize, ahead: None, render, output, auto_exposure, model })
 }
 
 /// A model for people.
@@ -717,7 +748,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         inverted: asked.flags & DEPTH_INVERTED != 0,
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
-    let named = if found.is_some() && asked.fsr.is_none() { (super::clock::RAYS, "DLSS Ray Reconstruction") } else { (super::clock::UPSCALER, "the upscaler") };
+    let named = if found.is_some() && asked.fsr.is_none() { (super::clock::RR_SETUP, "Ray Reconstruction setup") } else { (super::clock::UPSCALER, "the upscaler") };
     let record = |list: &ID3D12GraphicsCommandList7| {
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
@@ -725,11 +756,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
+            turn_many(list, read.iter().map(|t| &t.resource), Is::Home, Is::Read);
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
             done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()) }.map(|()| Did::Made);
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
+            turn_many(list, read.iter().map(|t| &t.resource), Is::Read, Is::Home);
             turn(list, &out.resource, Is::Written, Is::Home);
             if done.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
@@ -743,7 +774,6 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             return;
         };
         let _one = held(&ONE);
-        sweep(ngx);
         // (To be sharpened, the picture goes into a texture of ours first.)
         let between = sharpen::between(&renderer.device, &out, output);
         if let Some(between) = &between {
@@ -751,7 +781,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         }
         let most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
         // What both of its kinds are told; the answer of the library.
-        let make = |f: &Feature, fresh: bool| {
+        let make = |f: &Feature, fresh: bool, rays: bool| {
             let map = Map(f.params as *mut Params);
             map.resource(c"Color", color.resource.as_raw());
             map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
@@ -774,7 +804,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             map.i32(c"Reset", i32::from(reset || fresh));
             map.u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            super::clock::part(list, named.0, named.1);
+            // Time the feature actually evaluated, including ordinary DLSS after an RR refusal.
+            if rays {
+                super::clock::part(list, super::clock::RAYS, "DLSS Ray Reconstruction");
+            } else {
+                super::clock::part(list, super::clock::UPSCALER, "the upscaler");
+            }
             // SAFETY: an open list of ours; the feature and the textures stay for as long as the card needs them.
             let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
             super::clock::part(list, super::clock::RR_AFTER, "after the upscaler: sharpening, copies for frame generation");
@@ -811,7 +846,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     let (of_world, projection) = (found.view.of_world(), found.view.projection);
                     map.pointer(c"WorldToViewMatrix", of_world.as_ptr().cast());
                     map.pointer(c"ViewToClipMatrix", projection.as_ptr().cast());
-                    make(f, asked.last != Some(true)).map_err(refused)?;
+                    make(f, asked.last != Some(true), true).map_err(refused)?;
                     asked.camera = Some(found.view).filter(|_| found.sure);
                     Ok(guides.kinds)
                 })();
@@ -862,7 +897,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             // (The engine's own mask as it is: this one takes no other.)
             let mask = masks[0].as_ref().filter(|m| rr::mask_format(m, render).is_some() && rr::masks_too());
             Map(f.params as *mut Params).resource(c"DLSS.Input.Bias.Current.Color.Mask", mask.map_or(std::ptr::null_mut(), |t| t.resource.as_raw()));
-            let done = make(f, asked.last != Some(false));
+            let done = make(f, asked.last != Some(false), false);
             asked.last = done.is_ok().then_some(false);
             done.map(|()| Did::Made)
         })();
@@ -880,7 +915,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     };
     // SAFETY: the caller's.
     let recorded = unsafe { r.aside_as(named, &used, record) };
-    if recorded && named.0 == super::clock::RAYS && super::labels::scheduling_after_rr(true) {
+    if recorded && named.0 == super::clock::RR_SETUP && super::labels::scheduling_after_rr(true) {
         let ids: Vec<_> = used.iter().map(|t| t.id).collect();
         tracing::info!("schedule rr={} frame={frame} output={} textures={ids:?}", r.last(), out.id);
     }

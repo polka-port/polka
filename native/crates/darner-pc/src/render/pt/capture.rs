@@ -25,10 +25,10 @@ static STOP: OnceLock<String> = OnceLock::new();
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn budget(extra: u64) -> Result<u64, String> {
-    let [used, room] = card::memory_used().ok_or("unknown budget")?;
+    let [used, room] = card::for_detail().ok_or("unknown budget")?;
     let need = RESERVE.checked_add(extra).ok_or("size overflow")?;
-    if card::short() || room.checked_sub(used).is_none_or(|free| free < need) {
-        return Err(format!("pressure used={used} budget={room} need={need} short={}", card::short()));
+    if card::detail_short() || room.checked_sub(used).is_none_or(|free| free < need) {
+        return Err(format!("pressure used={used} budget={room} need={need} short={}", card::detail_short()));
     }
     Ok(room - used)
 }

@@ -101,7 +101,11 @@ impl Module {
     /// - float quotients, and float sums, differences and products of an operand that
     ///   [`Self::may_be_non_finite`] (three steps).
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
-        self.strict_cones(Vec::new(), false)
+        let mut strict = self.strict_cones(Vec::new(), false);
+        for (now, &before) in strict.iter_mut().zip(&self.strict_before_colours) {
+            *now |= before;
+        }
+        strict
     }
 
     /// [`Self::strict_fp_insts`], with the backward cones of `more` too. With `products` it is

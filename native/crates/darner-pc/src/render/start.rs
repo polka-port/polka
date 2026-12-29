@@ -105,6 +105,16 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         prepare::once_more(&device, places);
         (pipelines, drawn, before) = open()?;
     }
+    // All that was ever drawn with is made before play, and stays: none is left to come from disk in the middle of it. (A PC of 16 GB made 3,584 of
+    // its 7,567 at the start, and 380 more came in two minutes of play, with draws waiting 403 ms for them.) Not on a PC with less than 12 GB, where the
+    // driver's 0.3 MB for each is missed more; `POLKA_ALL_PIPELINES=0` is as before.
+    if std::env::var("DARNER_PC_RENDER_PIPELINES").is_err() && !std::env::var("POLKA_ALL_PIPELINES").is_ok_and(|v| v.trim() == "0") {
+        let all = super::pipelines::room_for(before.iter().filter(|(of, _)| of.compute.is_none()).count());
+        if all > pipelines.most() && super::pipelines::memory_here() >> 30 >= 12 {
+            tracing::info!("PC renderer: {all} pipelines may stay in the place of {}: all that was drawn with in earlier runs is made before play", pipelines.most());
+            pipelines = pipelines.at_most(all);
+        }
+    }
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
     let tables = Arc::new(space.near(TABLES)?);
@@ -183,6 +193,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let mut driver_last = None;
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
+                // The file reader can be idle throughout a stall.
+                crate::system::scarce::look();
                 if turn.is_multiple_of(5) {
                     driver::look(&mut driver_last);
                 }
@@ -192,6 +204,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 }
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
+                // Time alone cannot tell whether an old frame has reached the card.
+                if let Some(before) = Instant::now().checked_sub(Duration::from_secs(5))
+                    && lists.through(before)
+                {
+                    super::dlss::retire(before);
+                    super::rr::retire(before);
+                }
             }
         };
         thread("pc-pipelines".into(), Box::new(turns))?;

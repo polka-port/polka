@@ -1,7 +1,7 @@
 //! The passes about lanes ([`super::super::WAVE_UNIFORM`], [`super::super::WATERFALL`],
 //! [`super::super::HEAP_HOIST`]) and the uniformity they rest on.
 
-use super::super::super::{Attr, Bin, FxHashMap, Inst, Module, Op, Term, Ty, V, for_each_operand, pred, successors};
+use super::super::super::{Attr, Bin, Cast, FxHashMap, Inst, Module, Op, Term, Ty, V, for_each_operand, pred, successors};
 use super::super::{Effect, map_operands, resolve};
 
 /// What makes two instructions of [`Module::hoist_heap_handles`] the same value.
@@ -578,6 +578,38 @@ impl Module {
     /// left matches, so every lane of a wave of 64 or fewer matches; a payload that reads
     /// nothing the rounds made is that payload made once, before the loop, in every lane.
     pub(super) fn collapse_invariant_wave_waterfalls(&mut self) -> bool {
+        self.collapse_waterfalls(false)
+    }
+
+    /// The mesh program can pack both sides of the comparison in the
+    /// loop. Follow only integer packing, down to identical inputs made
+    /// outside the loop. A read of the first lane must be in this round:
+    /// the first lane from before the loop need not still be running.
+    fn same_mesh_key(&self, inside: &[bool], first: V, own: V, depth: u8) -> bool {
+        let local = |v| matches!(v, V::Inst(i) if inside[i as usize]);
+        if !local(first) {
+            return first == own;
+        }
+        if self.wave_rlf_arg(first) == Some(own) {
+            return !local(own);
+        }
+        let (V::Inst(a), V::Inst(b)) = (first, own) else { return false };
+        let (x, y) = (&self.insts[a as usize], &self.insts[b as usize]);
+        if depth >= 4 || x.ty != y.ty || self.int_bits(x.ty).is_none() {
+            return false;
+        }
+        let same = |u, v| self.same_mesh_key(inside, u, v, depth + 1);
+        match (&x.op, &y.op) {
+            (Op::Cast(Cast::ZExt, u), Op::Cast(Cast::ZExt, v)) => same(*u, *v),
+            (Op::Bin(Bin::Shl, u, by), Op::Bin(Bin::Shl, v, other)) => {
+                self.int_k(*by) == Some((64, 32)) && by == other && same(*u, *v)
+            }
+            (Op::Bin(Bin::Or, a, b), Op::Bin(Bin::Or, c, d)) => same(*a, *c) && same(*b, *d),
+            _ => false,
+        }
+    }
+
+    pub(in crate::emit::bitcode::opt) fn collapse_waterfalls(&mut self, mesh: bool) -> bool {
         let n_blocks = self.blocks.len();
         if n_blocks < 3 {
             return false;
@@ -781,6 +813,9 @@ impl Module {
                 let Op::Cmp(pred::EQ, lhs, rhs) = self.insts[cid as usize].op else {
                     return false;
                 };
+                if mesh {
+                    return self.same_mesh_key(&in_hdr, lhs, rhs, 0) || self.same_mesh_key(&in_hdr, rhs, lhs, 0);
+                }
                 let inv_lhs = !matches!(lhs, V::Inst(i) if in_hdr[i as usize]);
                 let inv_rhs = !matches!(rhs, V::Inst(i) if in_hdr[i as usize]);
                 (inv_rhs && self.strip_rlf_eq(&in_hdr, lhs, rhs, 0)) || (inv_lhs && self.strip_rlf_eq(&in_hdr, rhs, lhs, 0))

@@ -700,6 +700,10 @@ impl Recorder {
             let to_side = self.side(get(to + end::OBJECT), true)?;
             let (n_to, n_from) = (get::<u32>(to + end::PART), get::<u32>(from + end::PART));
             let all = n_to == u32::MAX || n_from == u32::MAX;
+            if listing::on() {
+                let what = format!("texels tex{} <- tex{}, parts {n_to:#x} <- {n_from:#x}", to_side.id(), from_side.id());
+                self.note(|| what);
+            }
             if all
                 && let (Side::Ours(a), Side::Ours(b)) = (&to_side, &from_side)
                 && a.id != b.id
@@ -808,6 +812,9 @@ impl Recorder {
                 return Ok(Side::Rows(object, address, [u32::from(get::<u8>(object + 0x42)).max(1), slices.max(1), planes]));
             }
             if let Some(t) = r.textures.get(api) {
+                if written {
+                    r.textures.is_written(&t);
+                }
                 return Ok(Side::Ours(t));
             }
             let Some(What::Texture { desc, address }) = resources::what(api) else { return Err("a texture that is none".into()) };

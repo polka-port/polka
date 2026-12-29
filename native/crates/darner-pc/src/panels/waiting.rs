@@ -160,22 +160,24 @@ fn page(now: &Now, over: Spot) -> Page {
     page.more(SIZE_OF[1]);
     // (A window of its own, over whatever there is.)
     page.covers = 1.0;
-    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "GRAND THEFT AUTO VI", How::of(ACCENT).em(0.8).bold());
+    page.strip([0.0, 0.0], [SIZE_OF[0], 0.25], 0.0, 1.0);
+    page.mark([MARGIN, 1.1], 0.9);
     let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
-    page.words([MARGIN, 2.7], [ROOM, 2.4], "Preparing graphics programs", How::of(TEXT).em(1.6).bold());
+    page.words([MARGIN, 3.1], [ROOM, 2.4], "Compiling shaders", How::of(TEXT).em(1.7).bold());
     let why = "This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play.";
-    page.words([MARGIN, 5.3], [ROOM, 2.9], why, How::of(QUIET).wrap());
+    page.words([MARGIN, 5.6], [ROOM, 2.9], why, How::of(QUIET).wrap());
     let part = if now.begins { 1.0 } else { now.part };
-    page.fill([MARGIN, 8.8], [ROOM, 0.5], LINE);
+    page.fill([MARGIN, 8.7], [ROOM, 0.7], LINE);
     if part > 0.0 {
-        page.fill([MARGIN, 8.8], [ROOM * part, 0.5], ACCENT);
+        // (The part done in the run's colours, as far along the run as it is done.)
+        page.strip([MARGIN, 8.7], [ROOM * part, 0.7], 0.0, part);
     }
     if now.begins {
         page.words([MARGIN, 9.7], [ROOM, 1.5], "The game is starting\u{2026}", How::of(TEXT).bold());
         return page;
     }
-    page.words([MARGIN, 9.7], [ROOM / 2.0, 1.5], format!("{} %", (part * 100.0) as u32), How::of(TEXT).bold());
+    page.words([MARGIN, 9.7], [ROOM / 2.0, 1.5], format!("{} %", (part * 100.0) as u32), How::of(super::page::VALUE).bold());
     page.words([MARGIN + ROOM / 2.0, 9.7], [ROOM / 2.0, 1.5], how_long(now.left), How::of(QUIET).at(Side::Right));
     page.fill(BUTTON[0], BUTTON[1], if over == Spot::Button { ACCENT } else { EDGE });
     let [[x, y], [w, h]] = BUTTON;

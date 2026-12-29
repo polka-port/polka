@@ -1,0 +1,7 @@
+VIrage 1.0.0 (headless)
+
+These files are free software under the GNU General Public License,
+version 3 or (at your option) any later version; see LICENSE.
+
+The complete source code is at https://github.com/VIrage-bench/VIrage
+Built from commit ac46df24c9c05956eea35b88cc5623790ebd05a9.

@@ -259,13 +259,91 @@ fn records_shader() {
         .args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-Fo"])
         .arg(out).arg("shaders/pt/sun.hlsl").status().expect("DXC for sun.hlsl");
     assert!(status.success(), "sun.hlsl failed: {status}");
+    println!("cargo:rerun-if-changed=shaders/pt/mirror.hlsl");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("mirror.dxil");
+    let status = std::process::Command::new(&dxc)
+        .args(["-T","cs_6_6","-E","main","-HV","2021","-O3","-Qstrip_reflect","-Qstrip_debug","-Fo"])
+        .arg(out).arg("shaders/pt/mirror.hlsl").status().expect("DXC for mirror.hlsl");
+    assert!(status.success(), "mirror.hlsl failed: {status}");
+    println!("cargo:rerun-if-changed=shaders/pt/temporal.hlsli");
     println!("cargo:rerun-if-changed=shaders/pt/gi.hlsl");
     println!("cargo:rerun-if-changed=../../shaders/replace/view_heap_layout.hlsli");
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("gi.dxil");
-    let status = std::process::Command::new(dxc)
-        .args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-Fo"])
-        .arg(out).arg("shaders/pt/gi.hlsl").status().expect("DXC for gi.hlsl");
-    assert!(status.success(), "gi.hlsl failed: {status}");
+    let folder = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // Keep the original programs too. Only a pack that already has
+    // all three matching shaders can use the four-row argument layout.
+    let replace = PathBuf::from("../../shaders/replace");
+    println!("cargo:rerun-if-changed=../../shaders/replace/final_gather.hlsli");
+    for key in ["bad01f53f53248e5", "2dc364df5d3278b8", "940c2635dc1312f4"] {
+        let source = replace.join(format!("{key}.compute.hlsl"));
+        println!("cargo:rerun-if-changed={}", source.display());
+        for suffix in ["original", "rows"] {
+            let mut compiler = std::process::Command::new(&dxc);
+            if suffix == "rows" {
+                compiler.arg("-DPOLKA_GATHER_ROWS=1");
+            }
+            let status = compiler
+                .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"])
+                .args(["-DDARNER_VIEW_HEAP_SIZE=1000000u", "-DDARNER_PACK_TABLES", "-I"])
+                .arg(&replace).arg(&source).arg("-Fo").arg(folder.join(format!("{key}.{suffix}.dxil")))
+                .status().expect("DXC for gather rows");
+            assert!(status.success(), "gather {key} {suffix} failed: {status}");
+        }
+    }
+    println!("cargo:rerun-if-changed=shaders/pt/gi_queue.hlsli");
+    println!("cargo:rerun-if-changed=shaders/pt/gi_packet.hlsli");
+    println!("cargo:rerun-if-changed=shaders/pt/gi_local.hlsli");
+    let single = "-DGI_SINGLE_FRAME=1";
+    let tiles = "-DGI_TILE_VIEWS=1";
+    let layers = "-DGI_LAYERED_QUERY=1";
+    let rows = "-DGI_CELL_ROWS=1";
+    let trace = "-DGI_QUEUE_WRITE=1";
+    let shade = "-DGI_QUEUE_READ=1";
+    let planes = "-DGI_QUEUE_PLANES=1";
+    for (file, flags) in [
+        ("gi.dxil", &[][..]),
+        ("gi_single.dxil", &[single]),
+        ("gi_tiles.dxil", &[single, tiles]),
+        ("gi_layers.dxil", &[single, tiles, layers]),
+        ("gi_rows.dxil", &[single, tiles, rows]),
+        ("gi_both.dxil", &[single, tiles, layers, rows]),
+        ("gi_clear.dxil", &[single, "-DGI_QUEUE_CLEAR=1"]),
+        ("gi_trace.dxil", &[single, trace]),
+        ("gi_local.dxil", &[single, "-DGI_QUEUE_PACKETS=1", "-DGI_LOCAL_HITS=1"]),
+        ("gi_local_sun.dxil", &[single, "-DGI_QUEUE_PACKETS=1", "-DGI_LOCAL_HITS=1", "-DGI_LOCAL_SUN=1"]),
+        ("gi_local_layers.dxil", &[single, tiles, layers, "-DGI_QUEUE_PACKETS=1", "-DGI_LOCAL_HITS=1", "-DGI_LOCAL_SUN=1"]),
+        ("gi_trace_packets.dxil", &[single, trace, "-DGI_QUEUE_PACKETS=1"]),
+        ("gi_trace_sectors.dxil", &[single, trace, "-DGI_QUEUE_PACKETS=1", "-DGI_QUEUE_SECTORS=1"]),
+        ("gi_trace_packet_layers.dxil", &[single, trace, "-DGI_QUEUE_PACKETS=1", layers]),
+        ("gi_trace_packet_wave.dxil", &[single, trace, "-DGI_QUEUE_PACKETS=1", layers, "-DGI_PACKET_WAVE=1"]),
+        ("gi_trace_packet_adjacent.dxil", &[single, trace, "-DGI_QUEUE_PACKETS=1", layers, "-DGI_PACKET_ADJACENT=1"]),
+        ("gi_trace_materials.dxil", &[single, trace, "-DGI_QUEUE_PACKETS=1", "-DGI_QUEUE_MATERIALS=1"]),
+        ("gi_shade.dxil", &[single, shade]),
+        ("gi_shade_sun.dxil", &[single, shade, layers]),
+        ("gi_shade_strips.dxil", &[single, shade, "-DGI_QUEUE_STRIPS=1"]),
+        ("gi_shade_strips_sun.dxil", &[single, shade, layers, "-DGI_QUEUE_STRIPS=1"]),
+        ("gi_trace_tiles.dxil", &[single, trace, tiles]),
+        ("gi_shade_tiles.dxil", &[single, shade, tiles]),
+        ("gi_trace_planes.dxil", &[single, trace, planes]),
+        ("gi_shade_planes.dxil", &[single, shade, planes]),
+        ("gi_trace_mix.dxil", &[single, trace, planes, tiles]),
+        ("gi_shade_mix.dxil", &[single, shade, planes, tiles]),
+        ("gi_trace_layers.dxil", &[single, trace, planes, tiles, layers]),
+        ("gi_shade_layers.dxil", &[single, shade, planes, tiles, layers, rows]),
+        ("gi_trace_light.dxil", &[single, trace, "-DGI_QUEUE_LIGHT=1"]),
+        ("gi_shade_light.dxil", &[single, shade, "-DGI_QUEUE_LIGHT=1"]),
+        ("gi_trace_split.dxil", &[single, trace, tiles, planes, "-DGI_QUEUE_LIGHT=1"]),
+        ("gi_shade_split.dxil", &[single, shade, tiles, planes, "-DGI_QUEUE_LIGHT=1"]),
+        ("gi_trace_far.dxil", &[single, trace, "-DGI_QUEUE_FAR=1"]),
+        ("gi_shade_far.dxil", &[single, shade, "-DGI_QUEUE_FAR=1"]),
+        ("gi_trace_far_mix.dxil", &[single, trace, tiles, planes, "-DGI_QUEUE_FAR=1"]),
+        ("gi_shade_far_mix.dxil", &[single, shade, tiles, planes, "-DGI_QUEUE_FAR=1"]),
+    ] {
+        let mut compiler = std::process::Command::new(&dxc);
+        compiler.args(flags);
+        let status = compiler.args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-Fo"])
+            .arg(folder.join(file)).arg("shaders/pt/gi.hlsl").status().expect("DXC for gi.hlsl");
+        assert!(status.success(), "{file} failed: {status}");
+    }
 }
 
 fn main() {

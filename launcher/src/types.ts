@@ -141,6 +141,7 @@ export interface Definition {
   defaultDetail: string | null
   advanced: boolean
   launchOnly: boolean
+  restartRequired: boolean
   /** Whether profiles carry it; the controller's settings stay on this PC. */
   inProfiles: boolean
 }

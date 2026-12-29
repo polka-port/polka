@@ -69,6 +69,21 @@ pub(super) struct Canvas {
 }
 
 impl Canvas {
+    /// A borderless 4K swap chain on a 1440p display can alternate between
+    /// desktop scaling and a smaller image in the top left. Resolve to the
+    /// actual client area in our final pass. Only an exact aspect match can
+    /// use the same sampling ratio on both axes. The engine and the
+    /// upscaler keep their full size.
+    pub(super) fn for_window(meant: [u32; 2], inside: Option<[u32; 2]>, covering: bool) -> Canvas {
+        let [w, h] = meant.map(u64::from);
+        if let Some([x, y]) = inside.filter(|_| covering)
+            && x > 0 && y > 0 && u64::from(x) < w && u64::from(x) * h == u64::from(y) * w
+        {
+            return Canvas { size: [x, y], at: [0; 2], picture: [x, y] };
+        }
+        Self::of(meant, inside)
+    }
+
     /// For a picture that is to be as large as `picture` in a window of the size `inside`, if that is known.
     pub(super) fn of(picture: [u32; 2], inside: Option<[u32; 2]>) -> Canvas {
         Canvas::made(picture, inside.filter(|_| !STRETCHES.load(Relaxed)))
@@ -104,6 +119,22 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_borderless_picture_larger_than_the_monitor_is_resolved_before_present() {
+        let uhd = [3840, 2160];
+        let qhd = [2560, 1440];
+        let actual = Canvas::for_window(uhd, Some(qhd), true);
+        assert_eq!((actual.size, actual.picture, actual.at), (qhd, qhd, [0, 0]));
+        assert_eq!(actual.interface(1.0), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(Canvas::for_window(uhd, Some([1920, 1080]), true).picture, [1920, 1080]);
+        for (picture, inside, covering) in [
+            (uhd, Some(qhd), false), (qhd, Some(uhd), true), (qhd, Some(qhd), true),
+            (uhd, None, true), (uhd, Some([0, 0]), true), (uhd, Some([1920, 1200]), true),
+        ] {
+            assert_eq!(Canvas::for_window(picture, inside, covering), Canvas::of(picture, inside));
+        }
+    }
 
     #[test]
     fn a_window_of_another_shape_has_black_beside_the_picture() {

@@ -23,7 +23,7 @@
 //! What the driver's compiler made of a pipeline is kept on disk ([`super::compiled`]) and given back to it the next time.
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -149,15 +149,24 @@ pub(crate) fn kept_with(memory: u64) -> usize {
     }
 }
 
-/// As many as stay on this one.
-pub(crate) fn kept_here() -> usize {
+/// How many may stay so that this many made at a start ([`super::programs::Programs::ahead`]) all are, with an eighth left for what is new.
+pub(crate) fn room_for(drawn: usize) -> usize {
+    drawn.div_ceil(7) * 8
+}
+
+/// The bytes of memory this PC has.
+pub(crate) fn memory_here() -> u64 {
     // SAFETY: a plain question; the structure says how large it is.
-    let memory = unsafe {
+    unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         if GlobalMemoryStatusEx(&mut all) == 0 { 0 } else { all.ullTotalPhys }
-    };
-    kept_with(memory)
+    }
+}
+
+/// As many as stay on this one.
+pub(crate) fn kept_here() -> usize {
+    kept_with(memory_here())
 }
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
@@ -177,7 +186,13 @@ impl Made {
 
     fn there(&self) -> Option<&State> {
         // SAFETY: a box of [`Self::finish`]'s, or null. Who takes it away lets nobody have it who may still use it ([`Pipelines::turn`]).
-        unsafe { self.state.load(Ordering::SeqCst).as_ref() }
+        let now = || unsafe { self.state.load(Ordering::SeqCst).as_ref() };
+        // [`Self::take`] has it away for a moment while it looks whether a draw wanted it, and puts it back if one did: a draw that looks just then
+        // waits for that, or its picture would lack the draw. (From Darner b34f30b1 by way of Vodka Continued's pull request 523, GPL-3.0-or-later.)
+        now().or_else(|| {
+            let _whole = lock(&self.done);
+            now()
+        })
     }
 
     /// Sets the pipeline state in `list`. False: there is none (yet).
@@ -348,6 +363,7 @@ struct Shared {
     finished: OnceLock<Finished>,
     /// The most threads that make things ahead at a time: a draw that waits finds another.
     most_ahead: usize,
+    allowed_ahead: AtomicUsize,
     formats: Formats,
     /// By [`key`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
@@ -391,6 +407,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Pipelines {
+    pub(super) fn gather_rows(&self) -> bool {
+        self.shared.pack.gather_rows()
+    }
+
     /// `threads`: how many pipelines are made at a time. (With none they only wait.)
     pub fn new(device: &ID3D12Device, pack: Arc<Pack>, threads: usize) -> Result<Self, String> {
         Self::with(device, pack, threads, None)
@@ -404,6 +424,7 @@ impl Pipelines {
             compiled,
             finished: OnceLock::new(),
             most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
+            allowed_ahead: AtomicUsize::new(if threads == 0 { usize::MAX } else { super::limit::compile_width(threads, super::limit::ordinary_left()) }),
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
@@ -492,7 +513,7 @@ impl Pipelines {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.programs.code(&s.pack).map_err(|why| format!("{}: {why}", recipe.programs))?;
+        let (first, pixel) = recipe.programs.code(&s.pack, &s.device).map_err(|why| format!("{}: {why}", recipe.programs))?;
         Ok(recipe.missing(recipe.name_with(&first, pixel.as_deref()), compiled, s.finished.get()))
     }
 
@@ -508,7 +529,7 @@ impl Pipelines {
     pub(super) fn trial(&self, of: &Pipeline, quad: bool, from: Option<&HashMap<Name, Vec<u8>>>, library: Option<&ID3D12PipelineLibrary1>) -> Result<Trial, String> {
         let s = &*self.shared;
         let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.programs.code(&s.pack)?;
+        let (first, pixel) = recipe.programs.code(&s.pack, &s.device)?;
         let name = recipe.name_with(&first, pixel.as_deref());
         let given = match from {
             Some(from) => from.get(&name).cloned(),
@@ -533,7 +554,7 @@ impl Pipelines {
         let Some(compiled) = s.compiled.as_ref() else { return sample };
         for (p, quad) in of.iter().step_by(of.len().div_ceil(most.max(1)).max(1)) {
             let Ok((recipe, first, pixel)) = s.recipe(p, *quad).and_then(|(_, recipe)| {
-                let (first, pixel) = recipe.programs.code(&s.pack)?;
+                let (first, pixel) = recipe.programs.code(&s.pack, &s.device)?;
                 Ok((recipe, first, pixel))
             }) else {
                 // (Of another pack, or one that no draw gets either: that is said there.)
@@ -580,6 +601,13 @@ impl Pipelines {
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
         let now = s.turn.fetch_add(1, Ordering::SeqCst) + 1;
+        // Once a second on the maintenance thread. Foreground requests never wait
+        // for this budget. Wake idle workers as soon as there is room again.
+        let allowed = super::limit::compile_width(s.most_ahead, super::limit::ordinary_left());
+        if s.allowed_ahead.swap(allowed, Ordering::Relaxed) < allowed {
+            let _queues = lock(&s.queues);
+            s.work.notify_all();
+        }
         let free: Vec<_> = {
             let mut going = lock(&s.going);
             let count = going.iter().take_while(|(when, _)| through(*when)).count();
@@ -587,11 +615,14 @@ impl Pipelines {
         };
         drop(free);
         let count = lock(&s.there).iter().filter(|m| !m.computes()).count();
-        if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+        // Keep the normal age and fence checks. Under pressure shed only idle
+        // graphics PSOs, including when prewarming raised the normal retention limit.
+        let most = if crate::system::scarce::is() { self.most.min(KEPT) } else { self.most };
+        if count <= most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
             return now;
         }
         // (Some more than need be, or every new one would bring the next look at all of them.)
-        let over = (count - self.most + self.most / 16).min(AT_A_TIME);
+        let over = (count - most + most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
         // (What is new and not drawn with yet was asked for with something that is: it gets as long as the others.)
@@ -624,6 +655,15 @@ impl Pipelines {
     /// What is kept on disk, in words.
     pub(crate) fn kept(&self) -> String {
         self.shared.compiled.as_ref().map_or("nothing is kept on disk".into(), Compiled::line)
+    }
+}
+
+impl Pipelines {
+    /// Live driver objects and outstanding requests. Reading the panel should not lock the signature table.
+    pub(crate) fn counts(&self) -> [u64; 2] {
+        let s = &*self.shared;
+        let [gone, made, failed, asked] = [&s.gone, &s.made, &s.failed, &s.asked].map(|n| n.load(Ordering::Acquire));
+        [made.saturating_sub(gone), asked.saturating_sub(made + failed)]
     }
 }
 
@@ -781,7 +821,7 @@ impl Shared {
             if let Some(made) = q.now.pop_front() {
                 return Some((made, false));
             }
-            if q.at_ahead < self.most_ahead
+            if q.at_ahead < self.most_ahead.min(self.allowed_ahead.load(Ordering::Relaxed))
                 && let Some(made) = q.ahead.pop_front()
             {
                 q.at_ahead += 1;
@@ -914,6 +954,12 @@ impl std::fmt::Display for Programs {
     }
 }
 
+/// The same choice is part of the warm-up stamp. Both processes use the same adapter.
+pub(super) fn packed_pairs(device: &ID3D12Device) -> bool {
+    static PAIRS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PAIRS.get_or_init(|| std::env::var("POLKA_PACKED_PAIRS").is_ok_and(|v| v.trim() == "1") && super::rays::of_nvidia(device))
+}
+
 impl Programs {
     fn of(pack: &Pack, p: &Pipeline, quad: bool) -> Result<Self, String> {
         let (stage, hash) = match (p.compute, p.mesh, p.vertex) {
@@ -931,8 +977,27 @@ impl Programs {
         Ok(Self { first: shader(stage, hash)?, pixel })
     }
 
+    /// A packed pair is optional. If the driver refuses it, build both originals under their own cache key.
+    /// Joined programs cannot use this fallback because the originals did not fit one another.
+    fn with_code<T>(
+        &self, pack: &Pack, device: &ID3D12Device2, make: impl Fn(&Code, Option<&[u8]>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (first, pixel) = self.code(pack, device)?;
+        match (make(&first, pixel.as_deref()), pixel, &self.pixel) {
+            (Err(why), Some(Taken::Paired(_)), Pixel::Of(original)) => {
+                // SAFETY: a query on the live device, with no pointers supplied by the caller.
+                if let Err(lost) = unsafe { device.GetDeviceRemovedReason() } {
+                    return Err(format!("packed pair failed: {why}, device lost: {lost}"));
+                }
+                tracing::warn!("PC renderer: packed pair {self} failed: {why}, trying both originals");
+                make(&self.first.code, Some(&original.code)).map_err(|e| format!("packed pair failed: {why}, originals: {e}"))
+            }
+            (result, _, _) => result,
+        }
+    }
+
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
-    fn code(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
+    fn code(&self, pack: &Pack, device: &ID3D12Device2) -> Result<(Code, Option<Taken>), String> {
         let first = &self.first;
         let mesh = first.stage == Stage::Mesh;
         let pixel = match &self.pixel {
@@ -941,6 +1006,19 @@ impl Programs {
             Pixel::MaskAlone => Taken::MaskAlone,
         };
         let Some(why) = values::misfit(&values::handed_on(&first.code)?, &values::taken(&pixel)?, mesh) else {
+            if mesh && packed_pairs(device)
+                && let Pixel::Of(p) = &self.pixel && p.stage == Stage::Pixel
+                && let Some([m, px]) = pack.paired((first.hash, &first.code), (p.hash, &p.code))
+            {
+                match (values::handed_on(&m), values::taken(&px)) {
+                    (Ok(sent), Ok(read)) if values::misfit(&sent, &read, true).is_none() => {
+                        static FIRST: std::sync::Once = std::sync::Once::new();
+                        FIRST.call_once(|| tracing::info!("PC renderer: packed mesh and pixel pairs in use"));
+                        return Ok((m, Some(Taken::Paired(px))));
+                    }
+                    _ => tracing::warn!("PC renderer: incompatible pair {self}, keeping both ordinary programs"),
+                }
+            }
             return Ok((first.code.clone(), Some(pixel)));
         };
         // A mesh program that hands on too much for its usual form: the one joined with this pixel program.
@@ -966,6 +1044,7 @@ impl Programs {
 /// The pixel program's code.
 enum Taken {
     Of(Code),
+    Paired(Code),
     MaskAlone,
 }
 
@@ -974,7 +1053,7 @@ impl std::ops::Deref for Taken {
 
     fn deref(&self) -> &[u8] {
         match self {
-            Self::Of(code) => code,
+            Self::Of(code) | Self::Paired(code) => code,
             Self::MaskAlone => QUAD_MASK_SHADER,
         }
     }
@@ -1007,19 +1086,17 @@ struct Recipe {
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
     fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
-        let make = || {
-            let (first, pixel) = self.programs.code(pack)?;
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
-            let name = self.name_with(&first, pixel.as_deref());
+        self.programs.with_code(pack, device, |first, pixel| {
+            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, first, pixel, None)?, false)) };
+            let name = self.name_with(first, pixel);
             if let Some(blob) = compiled.get(name) {
-                if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
+                if let Ok(state) = self.make_of(device, first, pixel, Some(&blob)) {
                     return Ok((state, true));
                 }
                 compiled.refused();
             }
-            self.compile(device, &first, pixel.as_deref(), compiled, name).map(|state| (state, false))
-        };
-        make().map_err(|why: String| format!("{}: {why}", self.programs))
+            self.compile(device, first, pixel, compiled, name).map(|state| (state, false))
+        }).map_err(|why| format!("{}: {why}", self.programs))
     }
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
@@ -1034,22 +1111,20 @@ impl Recipe {
 
     /// Has the driver do what is missing. `Ok(false)`: nothing was.
     fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, String> {
-        let keep = || {
-            let (first, pixel) = self.programs.code(pack)?;
-            let name = self.name_with(&first, pixel.as_deref());
+        self.programs.with_code(pack, device, |first, pixel| {
+            let name = self.name_with(first, pixel);
             let missing = self.missing(name, compiled, finished);
             if missing == Missing::Nothing {
                 return Ok(false);
             }
             // (One that waits to be written cannot be read yet: it has only just been compiled.)
             let half = if missing == Missing::Rest { compiled.get(name) } else { None };
-            if half.is_none_or(|half| self.make_of(device, &first, pixel.as_deref(), Some(&half)).is_err()) {
-                self.compile(device, &first, pixel.as_deref(), compiled, name)?;
+            if half.is_none_or(|half| self.make_of(device, first, pixel, Some(&half)).is_err()) {
+                self.compile(device, first, pixel, compiled, name)?;
             }
             finished.inspect(|f| f.add(name));
             Ok(true)
-        };
-        keep().map_err(|why: String| format!("{}: {why}", self.programs))
+        }).map_err(|why| format!("{}: {why}", self.programs))
     }
 
     fn compile(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, compiled: &Compiled, name: Name) -> Result<ID3D12PipelineState, String> {
@@ -1630,6 +1705,7 @@ pub(crate) mod tests {
         assert_eq!((there(), going()), (vec![0, 1, 0, 1, 1, 0], 3));
         turns(5, false);
         assert_eq!((there(), going(), pipelines.stats().gone), (vec![0, 1, 0, 1, 1, 0], 3, 3));
+        assert_eq!(pipelines.counts(), [3, 0]);
         let (mut lately, mut want) = (pipelines.wanted_since(2), [all[1].name, all[4].name]);
         lately.sort_unstable();
         want.sort_unstable();

@@ -131,7 +131,7 @@ fn only_system_fix_ids_are_authorized_and_only_two_require_a_runner() {
     let exe = root.join("custom.exe");
     fs::write(&exe, "").unwrap();
     assert!(matches!(setup_fix("gpupref", &exe), Ok(SetupFix::GpuPref(p)) if p == exe));
-    assert!(matches!(setup_fix("nvprofile", &exe), Ok(SetupFix::NvProfile(p)) if p == exe));
+    assert!(setup_fix("nvprofile", &exe).is_err());
     for id in [
         "driver",
         "preset",

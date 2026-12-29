@@ -5,8 +5,10 @@
 pub(crate) mod awards;
 mod awards_glyphs;
 pub(crate) mod building;
+mod drag;
 mod f1;
 pub(crate) use f1::set_by_rows;
+pub(crate) use f1::base::rig::on_wine;
 mod figures;
 mod limits;
 mod load;
@@ -241,6 +243,23 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
 
 /// The mouse over the game's window: its clicks and its wheel are the menu's while that is open.
 pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) {
+    // (The figures can be taken with the mouse whether the menu is open or not: Ctrl and Shift held.)
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    if matches!(message, WM_LBUTTONDOWN | WM_MOUSEMOVE) {
+        let at = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+        let mut inside = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: a plain question about the window whose message this is.
+        if unsafe { GetClientRect(window, &mut inside) } != 0 {
+            if message == WM_MOUSEMOVE {
+                drag::moved(wparam, at, (inside.right, inside.bottom));
+            } else if drag::down(wparam, at, (inside.right, inside.bottom)) {
+                return;
+            }
+        }
+    } else if message == WM_LBUTTONUP {
+        drag::up();
+    }
     if !open() {
         return;
     }
@@ -449,6 +468,7 @@ impl Panels {
         }
         if figures == 0 {
             (self.painted[1], self.overlay) = (None, Default::default());
+            drag::gone();
         }
         if !limits {
             self.painted[3] = None;
@@ -475,7 +495,7 @@ impl Panels {
                 if all {
                     numbers.say_more(picture);
                 }
-                self.painted[1] = Some(Arc::new(numbers.vodka_pane(all, picture, settings::panel_left(), settings::panel_scale())));
+                self.painted[1] = Some(drag::placed(numbers.vodka_pane(all, picture, settings::panel_left(), settings::panel_scale()), picture));
             }
             if limits {
                 self.painted[3] = self.paint(&limits::page(&numbers, &limits::Also::now()), settings::panel_scale(), other);

@@ -13,8 +13,8 @@ const script = new Script(launcherScript(own.map(node => node.getText().replace(
   '\nObject.assign(globalThis, { buttons, remapTargets, pressing, remapActionMoved, remapDefaultName, renderRemapNote, renderRemapControl,' +
   ' renderRemapRow, padIcon, padLook, resetRemap, resetRemapAction, heldButtons, startRemapCapture, cancelRemapCapture, ownSet, arrow })'))
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
-const runtime = read('../../crates/larp-game/src/settings.rs')
-const f10 = read('../../crates/larp-hle/src/settings/menu/catalog.rs')
+const runtime = read('../../native/crates/darner-game/src/settings.rs')
+const f10 = read('../../native/crates/darner-pc/src/panels/f1/polka/catalog.rs')
 
 function run(values = {}) {
   const t = (text, ...args) => args.reduce((all, arg, at) => all.replace(`{${at}}`, arg), text)

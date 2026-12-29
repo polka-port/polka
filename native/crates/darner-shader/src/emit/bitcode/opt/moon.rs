@@ -35,7 +35,7 @@ impl Module {
         }
     }
 
-    fn is_ro_handle(&self, h: V) -> bool {
+    pub(super) fn is_ro_handle(&self, h: V) -> bool {
         let V::Inst(id) = h else { return false };
         let Op::Call(f, args) = &self.insts[id as usize].op else {
             return false;

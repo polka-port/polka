@@ -4,6 +4,19 @@ The active save tree is `<data>/7952987A/saves`. The launcher leaves the
 adjacent storage, settings, and shader cache alone. Changing the data folder
 changes which backups the launcher shows.
 
+## VIrage benchmarks
+
+Before starting a series, the launcher takes one backup of the existing save
+tree. It appears in Saves as **Before VIrage benchmark**. A fresh profile
+with no saves needs no backup. If the launcher cannot copy a save, the
+series stops before the game starts.
+
+Each warm-up, repeat and variant starts with a fresh temporary copy of that
+backup and the original settings. The launcher points both the core and the
+game at that temporary data directory and disables achievement recording.
+The cache stays shared across passes. Closing the game drops the temporary
+copy. The backup stays available through Saves, including after cancellation.
+
 ## Storage and recovery
 
 A new backup lives in `<data>/7952987A/saves-backup-v1-<Unix nanoseconds>/`.

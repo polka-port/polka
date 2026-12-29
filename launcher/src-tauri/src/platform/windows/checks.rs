@@ -646,7 +646,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
         if let Some(reason) = crate::cpu::incompatibility(exe) {
             checks.push(cpu_check(reason));
-        } else {
+        } else if crate::platform::DRIVER_PROFILE {
             checks.extend(check_nvprofile(&facts, exe, root));
         }
         checks.extend(super::driver_cache::check(&facts, &config.paths.cache_dir));
@@ -675,7 +675,7 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
         // Only through its reviewed preview (pc_setup_preview / pc_setup_apply).
         "pagefile" | "dxr" => bail!("Review this change in System first."),
         "hags" => Ok(SetupFix::Hags),
-        "nvprofile" => Ok(SetupFix::NvProfile(setup_runner(exe)?)),
+        "nvprofile" if crate::platform::DRIVER_PROFILE => Ok(SetupFix::NvProfile(setup_runner(exe)?)),
         "gpupref" => Ok(SetupFix::GpuPref(setup_runner(exe)?)),
         "shaders" => Ok(SetupFix::Shaders),
         other => bail!("Nothing to apply for {other}"),
