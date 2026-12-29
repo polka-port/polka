@@ -729,8 +729,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     first.then(|| ours.join(", "))
 }
 
-/// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160, also where the picture is as
-/// large itself ([`engine::budget::interface_in_picture`]): the memory for both is measured for that ([`engine::budget`]).
+/// The interface must use the same plane as the back buffer reservation in [`engine::budget`].
 ///
 /// # Safety
 /// As for [`applying`].
@@ -740,12 +739,12 @@ unsafe fn interface(block: Block, output: (u32, u32)) {
     const HEIGHT: usize = 0x640;
     // SAFETY: by contract; read in the engine's code.
     unsafe {
-        if engine::budget::interface_in_picture(output.0, output.1) {
-            block.put(OWN, Kind::Bool, 0.0);
-        } else {
+        if let Some((w, h)) = engine::budget::interface_plane(output) {
             block.put(OWN, Kind::Bool, 1.0);
-            block.put(WIDTH, Kind::U32, 3840.0);
-            block.put(HEIGHT, Kind::U32, 2160.0);
+            block.put(WIDTH, Kind::U32, w as f64);
+            block.put(HEIGHT, Kind::U32, h as f64);
+        } else {
+            block.put(OWN, Kind::Bool, 0.0);
         }
     }
 }
@@ -1089,6 +1088,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing is left over");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn hud_size_stays_separate_when_settings_are_applied_again() {
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = Block(block.as_mut_ptr());
+        let native = std::env::var("POLKA_HUD_NATIVE").is_ok_and(|value| value.trim() == "1");
+        let plane = if native { (2560.0, 1440.0) } else { (3840.0, 2160.0) };
+        for height in [960.0, 1440.0, 2160.0] {
+            // SAFETY: this test owns the complete settings block.
+            unsafe {
+                b.put(0x640, Kind::U32, height);
+                interface(b, (2560, 1440));
+                assert_eq!(b.get(0x638, Kind::Bool), 1.0);
+                assert_eq!((b.get(0x63C, Kind::U32), b.get(0x640, Kind::U32)), plane);
+            }
+        }
+        println!("separate HUD plane {plane:?}");
     }
 
     #[test]

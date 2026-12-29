@@ -397,6 +397,42 @@ fn window_lists_alternate_pictures_and_a_hidden_interface() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+#[test]
+fn hud_compass_and_map_keep_their_place_on_both_1440p_layouts() {
+    let Some(gpu) = Gpu::get() else {
+        eprintln!("HUD placement test skipped: no D3D12 device");
+        return;
+    };
+    // One tenth the width and height. Alternate separate HUD surfaces
+    // across reused command lists, including a return to the larger one.
+    let size = [256, 144];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let scene = texture(&gpu, &textures, 0x1000, size, 28, |_, _| 0xff00_0000);
+    let layers = [2, 3].map(|scale| {
+        texture(&gpu, &textures, 0x1000 * scale as usize, [128 * scale, 72 * scale], 28, |x, y| {
+            match (x / scale, y / scale) {
+                (45..=82, 2..=4) => 0xff00_00ff,
+                (2..=21, 59..=69) => 0xff00_ff00,
+                (120..=126, 2..=5) => 0xffff_0000,
+                _ => 0,
+            }
+        })
+    });
+    for table in [true, false] {
+        let mut pass = Pass::with_table(&gpu.device, table).unwrap();
+        pass.wanted = || PLAIN;
+        for i in 0..12 {
+            let shot = drawn_as(&gpu, &mut pass, Canvas::of(size, None), DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &scene, false, Some(&layers[i % 2]), Draws::Whole, (i % 3) as u32);
+            assert_eq!(at(&shot, 128, 7), 0xff00_00ff);
+            assert_eq!(at(&shot, 192, 7), 0xff00_0000);
+            assert_eq!(at(&shot, 23, 130), 0xff00_ff00);
+            assert_eq!(at(&shot, 248, 7), 0xffff_0000);
+        }
+    }
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+    println!("24 HUD composites checked");
+}
+
 /// What Streamline is given: the picture without the interface, and the interface over it, are the picture of the window together.
 #[test]
 fn the_interface_alone_over_the_picture_without_it_is_what_the_window_shows() {
