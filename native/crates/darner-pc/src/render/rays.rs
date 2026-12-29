@@ -290,6 +290,8 @@ struct Taken {
 
 /// So many bytes of structures that were given back are kept for the sake of older ones of instances, which may name them.
 const HELD: u64 = 256 << 20;
+pub(super) const EXPIRED: &str = "a structure for rays that is older than what went";
+pub(super) const EXPIRED_CONTACT: &str = "expired contact shadow structure, empty fallback";
 
 pub(super) fn shadow_view(n: usize, table: usize, entry: u32, compute: Option<u64>) -> bool {
     (n, table, entry) == (1, 1, 5) && matches!(compute, Some(0xe8c9_6235_8d86_2e3f | 0xafee_a48b_bb99_13ad))
@@ -371,6 +373,18 @@ mod shadow_tests {
         assert!(retire_scene(&t, 10, None, true, true, 31));
         assert!(retire_scene(&Taken { shadow: false, ..t }, 10, None, true, true, 30));
         assert!(!retire_scene(&t, 9, None, true, false, 30));
+    }
+
+    #[test]
+    fn an_active_contact_scene_can_survive_the_256_mib_cutoff_with_headroom() {
+        let t = Taken { top: Some(100), shadow: true, traced: Some(699), ..Default::default() };
+        let held = 275 << 20;
+        let charge = shadow_charge(held, 140 << 20, 1024, 1024, 600, true);
+        let room = |used| shadow_room(charge, 40 << 20, (563 << 20, 140 << 20), (40 << 20, 104 << 20), Some([used, 15 << 30]));
+        assert!(retire_scene(&t, 100, None, held > HELD, false, 700));
+        assert!(!retire_scene(&t, 100, None, held > HELD, room(9 << 30), 700));
+        assert!(retire_scene(&t, 100, None, held > HELD, room(14 << 30), 700));
+        assert!(retire_scene(&t, 100, Some(100), held > HELD, room(9 << 30), 700));
     }
 
     #[test]
@@ -845,7 +859,7 @@ impl Rays {
         }
         t.top.ok_or("a structure for rays where one of triangles has come to lie")?;
         if t.past {
-            return Err("a structure for rays that is older than what went");
+            return Err(EXPIRED);
         }
         t.shadow = shadow || (t.traced == Some(now) && t.shadow);
         t.traced = Some(now);

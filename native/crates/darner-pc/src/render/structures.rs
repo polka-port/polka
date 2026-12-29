@@ -162,6 +162,13 @@ impl Recorder {
             Ok(()) => at,
             Err(why) => {
                 if r.rays.on() && !why.is_empty() {
+                    // Count the two contact inputs separately even in a control
+                    // run. A miss elsewhere cannot establish that shadows failed.
+                    let why = if why == rays::EXPIRED && (shadow || rays::shadow_view(n, i, entry, self.hashes()[0])) {
+                        rays::EXPIRED_CONTACT
+                    } else {
+                        why
+                    };
                     r.why_of(why, || format!("{at:#x}"));
                 }
                 r.rays.nothing
