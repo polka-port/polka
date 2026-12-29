@@ -130,6 +130,7 @@ const RULES: &[Rule] = &[
     Rule("commit-limit", |e| e.header.starts_with("windows commit limit reached"), Likely, "Virtual memory ran out.", &["Close memory-intensive apps.", if crate::platform::WRAPPED { "Check available RAM and swap in System." } else { "Check that Windows manages the paging file and has free disk space." }]),
     Rule("llvm-memory", |e| e.header.starts_with("llvm error: out of memory"), Likely, "The compiler ran out of memory.", &["Close memory-intensive apps.", SYSTEM]),
     Rule("agility", |e| e.startup == Some(StartupError::Agility), Likely, "Direct3D reported an invalid SDK configuration.", &[if crate::platform::WRAPPED { "Check the runner and vkd3d-proton in System." } else { "Check the Agility SDK in System → Runtimes." }]),
+    Rule("nvapi-cvv", |e| e.startup == Some(StartupError::NvapiCvv), Likely, "Windows did not expose CPU-visible VRAM.", &["With Resizable BAR enabled, turn on NVIDIA CPU-visible VRAM (NVAPI) in Settings → Advanced → Memory, then try again.", LOGS]),
     Rule("d3d12", |e| matches!(e.startup, Some(StartupError::D3d12(_) | StartupError::EnhancedBarriers)), Likely, "Direct3D 12 could not start with the required features.", &[SYSTEM, LOGS]),
     Rule("game-build", |e| e.startup == Some(StartupError::GameBuild) || e.unknown_build && e.image == Some(ImageError::Load), Likely, "Polka could not recognize this game build.", &[VERIFY, UPDATE]),
     Rule("malformed-image", |e| e.image == Some(ImageError::Malformed), Likely, "Polka could not read the executable image.", &[SYSTEM, VERIFY]),

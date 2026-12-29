@@ -278,6 +278,19 @@ fn startup_recovery_requires_the_terminal_stderr_of_the_right_command() {
 }
 
 #[test]
+fn startup_recovery_identifies_the_native_nvidia_memory_advice() {
+    const MESSAGE: &str = "2026-01-01T00:00:00Z ERROR darner_pc::start: the game cannot start: PC renderer: NVIDIA GPU does not have memory the processor writes in place (GPU upload heaps require CPU-visible VRAM); with Resizable BAR enabled, try `nvapi_cvv = on` under [picture] in settings.ini to use NVIDIA's driver";
+    for kind in [Kind::Play, Kind::Shaders] {
+        assert_eq!(recovery(kind, 1, &[MESSAGE]), Some(StartupError::NvapiCvv));
+        assert_eq!(recovery(kind, 1, &[&format!("INFO title: {MESSAGE}")]), None);
+        assert_eq!(recovery(kind, 1, &[&MESSAGE.replace("`nvapi_cvv = on`", "")]), None);
+        assert_eq!(recovery(kind, 1, &[MESSAGE, "Error: something else"]), None);
+        assert_eq!(recovery(kind, 0, &[MESSAGE]), None);
+    }
+    assert_eq!(recovery(Kind::Profile, 1, &[MESSAGE]), None);
+}
+
+#[test]
 fn startup_recovery_matches_explicit_d3d12_play_and_preparation_failures() {
     assert_eq!(
         recovery(Kind::Play, 1, &[HOST, INIT]),

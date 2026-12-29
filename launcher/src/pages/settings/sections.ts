@@ -47,7 +47,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   advanced: [
     ['Rendering', ['dlssInt8', 'frame_warp_reach', 'scaling_mode', 'taa', 'motion_blur_scale', 'motion_blur_limit']],
     ['Performance', ['asyncCompute', 'subrenderWorkers', 'prepareMode', 'lazyPipelines', 'gpuCrashDiagnostics', 'gpuCrashAuto']],
-    ['Memory', ['cardBudget', 'streamBudget', 'keptMipsMb', 'mipBias', 'dstorageCacheGb']],
+    ['Memory', ['cardBudget', 'streamBudget', 'keptMipsMb', 'mipBias', 'dstorageCacheGb', 'nvapi_cvv']],
     ['Presentation', ['allowTearing', 'sync_interval']],
     ['Overrides', ['experimental', 'mfgUnlocker', 'shaderReplace', 'driverProfile']],
   ],
@@ -72,5 +72,5 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
 export const startOnly = new Set([
   'resolution', 'hdr', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges',
   'heat_haze', 'reflection_quality', 'rt_local_shadows', 'enabled', 'prompts', 'texture_sharpness',
-  'anisotropic_filtering', 'full_reflections', 'raw_reflections',
+  'anisotropic_filtering', 'full_reflections', 'raw_reflections', 'nvapi_cvv',
 ])

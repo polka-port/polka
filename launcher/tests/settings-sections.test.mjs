@@ -42,6 +42,14 @@ function runHandlers(context, ...names) {
   runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), context)
 }
 
+test('the NVIDIA memory switch is visible in Advanced and requires a restart', () => {
+  const sections = settingsSections(definitions)
+  assert.deepEqual(sections.filter(s => s.keys.includes('nvapi_cvv')).map(s => s.id), ['advanced'])
+  assert.equal(startOnly.has('nvapi_cvv'), true)
+  assert.match(settingCopy.nvapi_cvv.label, /NVAPI/)
+  assert.match(settingCopy.nvapi_cvv.description, /Resizable BAR/)
+})
+
 test('Resolution fallback matches the native catalog and prefers the live definitions', () => {
   const native = title.split('key: "resolution"')[1].split('when: When::')[0]
   const sizes = [...native.matchAll(/c\("(\d+x\d+)"/g)].map(m => m[1])

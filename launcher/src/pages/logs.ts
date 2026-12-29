@@ -24,6 +24,12 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
       actions: [{ label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true }, logs],
     }
   }
+  if (startupError === 'nvapiCvv') {
+    return {
+      text: 'Windows did not expose CPU-visible VRAM. With Resizable BAR enabled, turn on NVIDIA CPU-visible VRAM (NVAPI) in Settings → Advanced → Memory, then try again.',
+      actions: [{ ...logs, primary: true }],
+    }
+  }
   if (startupError === 'enhancedBarriers') {
     return {
       text: 'Polka requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).',

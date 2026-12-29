@@ -364,6 +364,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'After a graphics failure, the next runs record light crash details. This stops after three clean runs.',
   },
   cardBudget: { label: 'VRAM limit', description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.' },
+  nvapi_cvv: {
+    label: 'NVIDIA CPU-visible VRAM (NVAPI)',
+    description: 'If Resizable BAR is enabled and Windows cannot provide GPU upload heaps, use the NVIDIA driver for shader preparation and play. Takes effect on the next launch.',
+  },
   streamBudget: {
     label: 'Texture streaming budget',
     description: 'Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.',

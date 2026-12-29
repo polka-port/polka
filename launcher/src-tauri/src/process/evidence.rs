@@ -6,6 +6,7 @@ pub(super) enum StartupError {
     Agility,
     D3d12(u32),
     EnhancedBarriers,
+    NvapiCvv,
     GameBuild,
 }
 
@@ -501,6 +502,13 @@ impl Diagnostics {
                 }
                 "error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound" => {
                     Some(StartupError::GameBuild)
+                }
+                _ if matches!(kind, Kind::Play | Kind::Shaders)
+                    && trace.strip_prefix("error darner_pc::start: the game cannot start: pc renderer: ")
+                        .is_some_and(|why| why.contains("memory the processor writes in place")
+                            && why.contains("`nvapi_cvv = on`")) =>
+                {
+                    Some(StartupError::NvapiCvv)
                 }
                 _ if matches!(kind, Kind::Play | Kind::Shaders) => d3d12_startup_error(&line.text),
                 _ => None,

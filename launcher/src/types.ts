@@ -224,7 +224,7 @@ export interface ProcessStatus {
   total: number | null
   failed: boolean
   cancelled: boolean
-  startupError: 'agility' | 'gameBuild' | 'enhancedBarriers' | { d3d12: number } | null
+  startupError: 'agility' | 'gameBuild' | 'enhancedBarriers' | 'nvapiCvv' | { d3d12: number } | null
 }
 
 export interface LogLine {

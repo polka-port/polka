@@ -618,6 +618,24 @@ mod tests {
     }
 
     #[test]
+    fn nvapi_cvv_round_trips_in_picture_without_changing_other_preferences() {
+        let key = "nvapi_cvv";
+        let def = definitions().into_iter().find(|d| d.key == key).unwrap();
+        assert_eq!(def.default_detail, Some("off"));
+        assert_eq!(def.choices, ["off", "on"]);
+        assert!(def.restart_required);
+        let on = Values::from([(key.into(), "on".into())]);
+        let file = rewrite("", &on).unwrap();
+        assert!(file.starts_with("[picture]"));
+        assert_eq!(parse(&file), on);
+        let original = "[picture]\nupscaler = dlss\nnvapi_cvv = off ; local\n[controller]\n";
+        let updated = rewrite(original, &on).unwrap();
+        assert!(updated.contains("nvapi_cvv = on ; local"));
+        assert_eq!(parse(&updated)["upscaler"], "dlss");
+        assert!(rewrite(original, &Values::from([(key.into(), "auto".into())])).is_err());
+    }
+
+    #[test]
     fn frame_warp_and_neural_scale_round_trip_in_picture_settings() {
         let warp = "frame_warp";
         let scale = "neural_rendering_scale";
