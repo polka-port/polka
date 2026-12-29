@@ -149,7 +149,7 @@ fn pack(places: &Places, game: &Path) -> Result<(), String> {
 }
 
 /// Changes whenever the programs in the pack do: a pack made for another value is made anew.
-const PACK: &str = "1.2.0-face1";
+const PACK: &str = "1.2.1";
 
 /// The game's Windows program, from the player's own copy (nothing happens if it is up to date).
 fn program(places: &Places, game: &Path) -> Result<PathBuf, String> {

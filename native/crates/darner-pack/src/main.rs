@@ -127,7 +127,7 @@ fn run() -> Result<(), String> {
     }
     // A resumed pack can reuse programs by source hash alone. Keep incomplete
     // 1.2.0 translations separate from the corrected compute graph programs.
-    let (out, work) = (std::path::Path::new(to), std::path::PathBuf::from(format!("{to}.work.face1{suffix}")));
+    let (out, work) = (std::path::Path::new(to), std::path::PathBuf::from(format!("{to}.work.121{suffix}")));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let said = std::cell::Cell::new(0);
     let went = make_with_pairs(

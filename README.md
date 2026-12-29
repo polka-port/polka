@@ -3,7 +3,7 @@
 Polka is an independent Windows compatibility project. The game runs its x86-64 code on the CPU.
 Polka handles console interfaces, translates GPU commands to Direct3D 12 and builds PC shaders locally.
 
-Latest release: [Polka v1.2.0](https://github.com/polka-port/polka/releases/tag/v1.2.0-native).
+Latest release: [Polka v1.2.1](https://github.com/polka-port/polka/releases/tag/v1.2.1-native).
 
 Community: [Fluxer](https://fluxer.gg/9Ef1mNl0).
 
