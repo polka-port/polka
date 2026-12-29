@@ -208,6 +208,7 @@ fn set_up() -> Result<Option<usize>, String> {
     };
     if let Some(threads) = render::only_compiles() {
         system::somebody_waits();
+        render::cvv::ask(settings::cvv_for_preparation(&at.data.join("settings.ini")));
         render::card()?;
         return render::compile_everything(&places, threads).map(|()| None);
     }

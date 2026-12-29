@@ -73,7 +73,7 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
             true
         }
         Ok(all) => {
-            tracing::warn!("nvapi_cvv: of no use: the processor sees {} MiB of the card's memory (Resizable BAR is off)", all >> 20);
+            tracing::warn!("nvapi_cvv: the driver shows only {} MiB of CPU-visible memory. Check Resizable BAR and the graphics driver.", all >> 20);
             false
         }
         Err(why) => {
@@ -102,7 +102,11 @@ fn enough(all: u64) -> bool {
 
 /// What a player whose card has none of it could do.
 pub(super) fn advice(vendor: u32) -> &'static str {
-    if vendor == NVIDIA && !ASKED.load(Relaxed) { "; if it is on, `nvapi_cvv = on` in settings.ini gets it from NVIDIA's driver" } else { "" }
+    if vendor == NVIDIA && !ASKED.load(Relaxed) {
+        "; with Resizable BAR enabled, try `nvapi_cvv = on` under [picture] in settings.ini to use NVIDIA's driver"
+    } else {
+        ""
+    }
 }
 
 /// How much of the card's memory the driver shows the processor. From here on it can make heaps of it.
@@ -115,7 +119,9 @@ fn seen(device: &ID3D12Device) -> Result<u64, String> {
         let (mut all, mut free) = (0, 0);
         match query(device.as_raw(), &mut all, &mut free) {
             0 => {
-                let _ = MAKES.set(makes);
+                if enough(all) {
+                    let _ = MAKES.set(makes);
+                }
                 Ok(all)
             }
             said => Err(format!("NvAPI_D3D12_QueryCpuVisibleVidmem: {said}")),
@@ -169,6 +175,9 @@ mod tests {
             Err(why) => return println!("none here: {why}"),
         };
         println!("the driver shows {} MiB", all >> 20);
+        if !enough(all) {
+            return println!("not enough CPU-visible memory to try a heap");
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: 4 << 20,
             Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT.into(),

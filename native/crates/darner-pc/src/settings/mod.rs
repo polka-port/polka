@@ -265,6 +265,23 @@ fn keep_line(path: &Path, key: &str, value: &str, section: &str) -> std::io::Res
     write(path, before.as_deref(), &file.text())
 }
 
+/// Pipeline preparation also creates a device. Read the same choice as Play,
+/// without writing a file, applying other settings or consuming lost-with.txt.
+pub(crate) fn cvv_for_preparation(path: &Path) -> bool {
+    let text = match read(path) {
+        Ok(text) => text.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!("settings: {} could not be read before preparing shaders: {e}", path.display());
+            String::new()
+        }
+    };
+    cvv_enabled(&options(path, &file::File::parse(&text)))
+}
+
+fn cvv_enabled(opts: &[Opt]) -> bool {
+    opts.iter().any(|o| matches!(o.def.target, Target::NvapiCvv) && o.value() == Some(1.0))
+}
+
 /// Reads the player's settings (a file with every option at its default is written if there is none) and tells everybody of ours. Once, before the
 /// engine is changed.
 pub fn load(path: PathBuf) {
@@ -929,6 +946,25 @@ mod tests {
 
     fn setting(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap()
+    }
+
+    #[test]
+    fn shader_preparation_respects_the_same_cvv_choice_as_play() {
+        for (text, on) in [
+            ("", false),
+            ("[picture]\r\nnvapi_cvv = on\r\n", true),
+            ("nvapi_cvv = 1\nnvapi_cvv = bad\n", true),
+            ("nvapi_cvv = on\nnvapi_cvv = off\n", false),
+            ("nvapi_cvv = on\nnvapi_cvv = default\n", false),
+            ("# nvapi_cvv = on\n", false),
+        ] {
+            let mut all = opts(text);
+            assert_eq!(cvv_enabled(&all), on, "{text}");
+            opt(&mut all, "nvapi_cvv").env = Some(0.0);
+            assert!(!cvv_enabled(&all));
+            opt(&mut all, "nvapi_cvv").env = Some(1.0);
+            assert!(cvv_enabled(&all));
+        }
     }
 
     #[test]

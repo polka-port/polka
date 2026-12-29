@@ -68,7 +68,7 @@ impl Can {
             (self.mesh >= D3D12_MESH_SHADER_TIER_1.0, "mesh shaders"),
             (self.rays >= D3D12_RAYTRACING_TIER_1_1.0, "ray tracing out of ordinary programs (DXR 1.1)"),
             (self.barriers, "enhanced barriers"),
-            (self.in_place, "memory the processor writes in place (is Resizable BAR on in the computer's firmware?)"),
+            (self.in_place, "memory the processor writes in place (GPU upload heaps require CPU-visible VRAM)"),
         ]
         .into_iter()
         .filter(|(can, _)| !can)
