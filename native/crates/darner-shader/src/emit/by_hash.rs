@@ -312,6 +312,28 @@ const HALF_WAVE_LDS: &[u64] = include!("by_hash/half_wave_lds.rs");
 /// one before a read stays. What bounds each program's addresses: with the entries.
 const OWN_PART_LDS: &[u64] = include!("by_hash/own_part_lds.rs");
 
+/// Keep the 1.1.7 / 1.1.8-rc1 LDS ordering for the compute graph programs whose
+/// output changed in 1.2.0. On wave32 a console wave spans two hardware waves.
+/// Keep both the first-write meeting and repeated exchanges in these programs.
+const FACE_LDS: &[u64] = &[
+    0x0709_e835_6abd_9082, // SmallMatMulAlignedOperation
+    0x24a8_3bd1_f400_880f, // ReduceProductTechnique
+    0x38a6_5783_327c_30b6, // BiasedDotOperation
+    0x3931_481a_3e2f_f49f, // ReduceArgMaxTechnique
+    0x3eed_5349_5087_63fb, // DotOperation
+    0x6b1e_c09d_ad51_d662, // ReduceStdTechnique
+    0x7031_554d_409c_394f, // ReduceArgMinTechnique
+    0x95ef_e597_345a_9e17, // ReduceSumTechnique
+    0xa26a_38d6_1f25_6901, // TransposeVecMatMulOperation
+    0xb22a_16a1_7897_6e1b, // TransposeVecMatMulAlignedOperation
+    0xc41e_e784_53b1_eed8, // ReduceMeanTechnique
+    0xe451_7260_2f62_80b6, // ReduceVarianceTechnique
+    0xe457_6c6e_ca0f_8ce3, // SmallMatMulOperation
+    0xe52a_6557_e730_c889, // ReduceMaxTechnique
+    0xe724_89e9_4f2e_167a, // ReduceL2NormTechnique
+    0xfcbb_2e25_040a_325b, // ReduceMinTechnique
+];
+
 /// Programs whose lane reads (`v_readlane_b32` at a lane of the other host wave, in a block
 /// every lane runs) that stand together in one block share their two group barriers, one LDS
 /// dword each (`Lower::lane_reads`).
@@ -555,6 +577,8 @@ pub(super) struct Lowering {
     pub halves: bool,
     /// [`OWN_PART_LDS`].
     pub own_part: bool,
+    /// Preserve the pre-1.2 compute graph LDS barriers. See [`FACE_LDS`].
+    pub face_lds: bool,
     /// [`BATCHED_LANE_READS`].
     pub batch: bool,
     /// [`COUNTED_VIEWS`].
@@ -597,6 +621,7 @@ fn lowering_of(h: u64) -> Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
         own_part: OWN_PART_LDS.contains(&h),
+        face_lds: FACE_LDS.contains(&h),
         batch: BATCHED_LANE_READS.contains(&h),
         counted: COUNTED_VIEWS.contains(&h),
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
@@ -624,6 +649,7 @@ thread_local! {
             alike: false,
             halves: false,
             own_part: false,
+            face_lds: false,
             batch: false,
             counted: false,
             chosen_samplers: false,
@@ -907,7 +933,7 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, local_wave_body, water_rays, volume_columns,
-            road_normals, uncounted,
+            road_normals, uncounted, face_lds,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -974,6 +1000,9 @@ fn rules_digest_with_scoped(
                 f.usize(at);
                 f.bool(is);
             }
+        }
+        if face_lds {
+            f.u64(21);
         }
         any = true;
     }
@@ -1104,8 +1133,31 @@ mod tests {
     /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
     /// depend on the order.
     #[test]
+    fn face_lds_is_scoped_and_in_the_cache_key() {
+        assert_eq!(FACE_LDS.len(), 16);
+        let settings = || (super::super::once_exchanges(), super::super::first_write_free());
+        let before = settings();
+        for &h in FACE_LDS {
+            let policy = lowering_of(h);
+            assert!(policy.face_lds && !policy.own_part, "{h:016x}");
+            let _program = enter_lowering(policy);
+            assert_eq!(settings(), (false, false), "{h:016x}");
+            for wave32 in [false, true] {
+                let digest = |id| rules_digest(id, None, Rules::default(), wave32, None);
+                assert_ne!(digest(h), digest(0xdead_beef_cafe_0001), "{h:016x}");
+            }
+        }
+        assert_eq!(settings(), before);
+        // FormulaOperation did not change. Keep unrelated own-part shaders optimized.
+        assert!(!lowering_of(0x0aa7_9340_9479_4dbf).face_lds);
+        for &h in OWN_PART_LDS {
+            assert!(lowering_of(h).own_part && !lowering_of(h).face_lds);
+        }
+    }
+
+    #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 18] = [
+        let tables: [(&str, Vec<u64>); 19] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1113,6 +1165,7 @@ mod tests {
             ("ALIKE", ALIKE.to_vec()),
             ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
             ("OWN_PART_LDS", OWN_PART_LDS.to_vec()),
+            ("FACE_LDS", FACE_LDS.to_vec()),
             ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
@@ -1541,6 +1594,7 @@ mod tests {
             .chain(ALIKE.iter().copied())
             .chain(HALF_WAVE_LDS.iter().copied())
             .chain(OWN_PART_LDS.iter().copied())
+            .chain(FACE_LDS.iter().copied())
             .chain(BATCHED_LANE_READS.iter().copied())
             .chain(BOUNDED_SCALAR_READS.iter().copied())
             .chain(CUBE_ARRAYS.iter().map(|e| e.0))

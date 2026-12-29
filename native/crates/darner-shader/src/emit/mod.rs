@@ -450,10 +450,12 @@ pub(crate) fn paired_lane_reads() -> bool {
 
 /// Whether an exchange between the two host waves of a console wave that its block makes only
 /// once takes LDS dwords of its own (`lower::Lower::once_dwords`), and so one group barrier
-/// instead of two: off with `POLKA_ONCE_EXCHANGES=0`.
+/// instead of two: off with `POLKA_ONCE_EXCHANGES=0`. Apply the per-program
+/// rule here so both lowering and the later barrier pass observe it.
 pub(crate) fn once_exchanges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("POLKA_ONCE_EXCHANGES").ok().as_deref()))
+    !by_hash::current_lowering().face_lds
+        && *ON.get_or_init(|| on_by_default(std::env::var("POLKA_ONCE_EXCHANGES").ok().as_deref()))
 }
 
 /// Whether a console wave64 compute program with no rule of its own, on a host of 32-lane waves,
@@ -479,7 +481,8 @@ pub(crate) fn base_by_first_thread() -> bool {
 /// after the last meeting kept (`lower::lds_left_out`): off with `POLKA_FIRST_WRITE_FREE=0`.
 pub(crate) fn first_write_free() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("POLKA_FIRST_WRITE_FREE").ok().as_deref()))
+    !by_hash::current_lowering().face_lds
+        && *ON.get_or_init(|| on_by_default(std::env::var("POLKA_FIRST_WRITE_FREE").ok().as_deref()))
 }
 
 /// Whether a proven program that each host wave on its own still leaves for waves of 64 is

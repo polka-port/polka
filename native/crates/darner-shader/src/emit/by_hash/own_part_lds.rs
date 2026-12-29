@@ -39,15 +39,4 @@
     // bytes at 12k are the thread's own (12k spans 0..756, a part every 12 bytes). The 24
     // reads of other threads' parts follow the writes; the meeting before them stays.
     0xa64f_464c_720e_baed,
-    // A filter over a cache of 32 x 8 cells of 8 bytes, twice (bytes 0..2047 and 2048..4095, the
-    // 1024 dwords the program has): a group of 8 x 8 threads, one console wave64, the thread's x
-    // and y from its number (0..7 each). Each thread fills the four cells x + 8j + 32y, j = 0..3,
-    // of both halves: sixteen plain stores at 8 (x + 8j + 32y) and + 4, and the same + 2048.
-    // x + 8j is each of 0..31 for one (x, j), so a cell is one thread's. The reads of other
-    // threads' cells follow the stores in each turn of the loop over the tile list; the meeting
-    // before them stays, and so does the one before the next turn's first store.
-    0x0709_e835_6abd_9082,
-    // A longer program with the same cache: the same sixteen stores at the same places, and no
-    // other LDS write.
-    0xe457_6c6e_ca0f_8ce3,
 ]

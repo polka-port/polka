@@ -110,7 +110,12 @@ fn pack(places: &Places, game: &Path) -> Result<(), String> {
     let kept = std::env::var("POLKA_KEEP_PACK").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
     let current = std::fs::read_to_string(&made).is_ok_and(|of| of.trim() == PACK);
     if pack.is_file() {
-        if current || kept {
+        if current {
+            println!("Polka: shader pack {PACK} is current.");
+            return Ok(());
+        }
+        if kept {
+            println!("Polka: POLKA_KEEP_PACK=1 keeps an older pack. Shader changes for {PACK} are inactive.");
             return Ok(());
         }
         println!("Polka: the shader pack is of an older version: it is made anew.");
@@ -127,6 +132,8 @@ fn pack(places: &Places, game: &Path) -> Result<(), String> {
         Ok(()) => {
             if let Err(e) = std::fs::write(&made, PACK) {
                 println!("Polka: {} could not be written ({e}): the pack is made again at the next start.", made.display());
+            } else {
+                println!("Polka: shader pack {PACK} is ready.");
             }
             if before.is_file() && let Err(e) = std::fs::remove_file(&before) {
                 println!("Polka: {} could not be removed: {e}", before.display());
@@ -142,7 +149,7 @@ fn pack(places: &Places, game: &Path) -> Result<(), String> {
 }
 
 /// Changes whenever the programs in the pack do: a pack made for another value is made anew.
-const PACK: &str = "1.2.0";
+const PACK: &str = "1.2.0-face1";
 
 /// The game's Windows program, from the player's own copy (nothing happens if it is up to date).
 fn program(places: &Places, game: &Path) -> Result<PathBuf, String> {
